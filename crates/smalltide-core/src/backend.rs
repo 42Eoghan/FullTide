@@ -98,6 +98,8 @@ pub struct FlashDecodeParams {
     pub window: usize,
     /// True when V cache is packed Q4_asym32 (64B nibbles + 16B scales per head) instead of FP8.
     pub v_q4: bool,
+    /// Optional gate `[n_q_heads, 128]` for fused `out = attn * sigmoid(gate)` inside reduce.
+    pub gate: Option<DeviceBuf>,
 }
 
 /// Parameters for the multi-row causal prefill attention.
@@ -147,6 +149,7 @@ pub struct GemvSegment {
     pub n_rows: usize,
     pub k_cols: usize,
     pub is_bf16: bool,
+    pub is_swz: bool,
 }
 
 /// Inputs/outputs of the fused decode attention prep (see `ComputeBackend::attn_prep_decode`).
@@ -492,6 +495,123 @@ pub trait ComputeBackend: Send + Sync {
         stream: Stream,
     ) -> Result<()>;
 
+    /// 100%-VRAM GGUF MoE decode (`w13 + SiTU` then `w2`) for one physical layer.
+    #[allow(clippy::too_many_arguments)]
+    fn gguf_moe_decode_experts(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _w13_layer: DeviceBuf,
+        _w13_scales: DeviceBuf,
+        _w2_layer: DeviceBuf,
+        _w2_scales: DeviceBuf,
+        _topk_ids: DeviceBuf,
+        _w13_type: u32,
+        _w13_stride: usize,
+        _w2_type: u32,
+        _w2_stride: usize,
+        _hidden: usize,
+        _inter: usize,
+        _top_k: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gguf_moe_decode_experts".into()))
+    }
+
+    /// 100%-VRAM GGUF MoE decode weighted sum + optional fused `sconv_mlp` and residual.
+    #[allow(clippy::too_many_arguments)]
+    fn gguf_moe_decode_post(
+        &self,
+        _out: DeviceBuf,
+        _tmp: DeviceBuf,
+        _topk_weights: DeviceBuf,
+        _top_k: usize,
+        _sconv: Option<(DeviceBuf, DeviceBuf, DeviceBuf)>,
+        _hidden: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gguf_moe_decode_post".into()))
+    }
+
+    /// 100%-VRAM GGUF MoE grouped batched (`T=2..8` verify / prefill) for one physical layer.
+    #[allow(clippy::too_many_arguments)]
+    fn gguf_moe_grouped(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _w13_layer: DeviceBuf,
+        _w13_scales: DeviceBuf,
+        _w2_layer: DeviceBuf,
+        _w2_scales: DeviceBuf,
+        _work: DeviceBuf,
+        _pairs: DeviceBuf,
+        _n_work: usize,
+        _w13_type: u32,
+        _w13_stride: usize,
+        _w2_type: u32,
+        _w2_stride: usize,
+        _hidden: usize,
+        _inter: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gguf_moe_grouped".into()))
+    }
+
+    /// 100%-VRAM GGUF MoE WMMA grouped prefill (M64 tiles, f16 x16/mid16) using caller-built work/pairs.
+    #[allow(clippy::too_many_arguments)]
+    fn gguf_moe_grouped_wmma(
+        &self,
+        _mid16: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _x16_scratch: DeviceBuf,
+        _w13_layer: DeviceBuf,
+        _w13_scales: DeviceBuf,
+        _w2_layer: DeviceBuf,
+        _w2_scales: DeviceBuf,
+        _work: DeviceBuf,
+        _pairs: DeviceBuf,
+        _rows: usize,
+        _n_work: usize,
+        _w13_type: u32,
+        _w13_stride: usize,
+        _w2_type: u32,
+        _w2_stride: usize,
+        _hidden: usize,
+        _inter: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gguf_moe_grouped_wmma".into()))
+    }
+
+    /// 100%-VRAM GGUF MoE WMMA grouped prefill with zero-sync GPU-side routing grouping (rows <= 1024).
+    #[allow(clippy::too_many_arguments)]
+    fn gguf_moe_grouped_wmma_gpu_plan(
+        &self,
+        _mid16: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _x16_scratch: DeviceBuf,
+        _route: DeviceBuf,
+        _desc: DeviceBuf,
+        _w13_layer: DeviceBuf,
+        _w13_scales: DeviceBuf,
+        _w2_layer: DeviceBuf,
+        _w2_scales: DeviceBuf,
+        _rows: usize,
+        _w13_type: u32,
+        _w13_stride: usize,
+        _w2_type: u32,
+        _w2_stride: usize,
+        _hidden: usize,
+        _inter: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gguf_moe_grouped_wmma_gpu_plan".into()))
+    }
+
     /// Sigmoid + bias-aided Top-8 MoE router.
     #[allow(clippy::too_many_arguments)]
     fn router_topk8(
@@ -686,6 +806,56 @@ pub trait ComputeBackend: Send + Sync {
     fn gemm_fp8_rows(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf,
         rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()>;
 
+    /// Whether this backend supports `FP8_SWZ16x32` tiled dense FP8 weights (`n_rows % 16 == 0 && k_cols % 32 == 0`).
+    fn supports_fp8_swz(&self) -> bool { false }
+
+    /// Single-row FP8 E4M3FN GEMV using `FP8_SWZ16x32` layout.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_fp8_swz(
+        &self,
+        _out: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemv_fp8_swz".into()))
+    }
+
+    /// `gemm_fp8_rows_decode` using `FP8_SWZ16x32` layout.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_decode_swz(
+        &self,
+        _y: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemm_fp8_rows_decode_swz".into()))
+    }
+
+    /// `gemm_fp8_rows` using `FP8_SWZ16x32` layout.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_fp8_rows_swz(
+        &self,
+        _y: DeviceBuf,
+        _x: DeviceBuf,
+        _w_fp8: DeviceBuf,
+        _row_scales: DeviceBuf,
+        _rows: usize,
+        _n_rows: usize,
+        _k_cols: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemm_fp8_rows_swz".into()))
+    }
+
     /// `out[n] = W_bf16[n, :] . x` (single-row decode / unembed with native BF16 weights).
     fn gemv_bf16(&self, _out: DeviceBuf, _x: DeviceBuf, _w_bf16: DeviceBuf,
         _n_rows: usize, _k_cols: usize, _stream: Stream) -> Result<()> {
@@ -696,6 +866,19 @@ pub trait ComputeBackend: Send + Sync {
     fn gemm_bf16_rows(&self, _y: DeviceBuf, _x: DeviceBuf, _w_bf16: DeviceBuf,
         _rows: usize, _n_rows: usize, _k_cols: usize, _stream: Stream) -> Result<()> {
         Err(crate::SmallTideError::Unsupported("gemm_bf16_rows".into()))
+    }
+
+    /// `out[n] = dequant_q4_k(W_q4k[n, :]) . x` (single-row decode / unembed with native GGML Q4_K weights).
+    fn gemv_q4_k(&self, _out: DeviceBuf, _x: DeviceBuf, _w_q4k: DeviceBuf,
+        _n_rows: usize, _k_cols: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemv_q4_k".into()))
+    }
+
+    /// `y[m, n] = dequant_q4_k(W_q4k[n, :]) . x[m, :]` (batched decode / verify with native GGML Q4_K weights).
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_q4_k_rows(&self, _y: DeviceBuf, _x: DeviceBuf, _w_q4k: DeviceBuf,
+        _rows: usize, _n_rows: usize, _k_cols: usize, _stream: Stream) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("gemv_q4_k_rows".into()))
     }
 
     /// `y[m, n] = W_f32[n, :] . x[m, :]`.

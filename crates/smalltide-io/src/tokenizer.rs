@@ -131,6 +131,107 @@ impl BpeTokenizer {
         })
     }
 
+    /// Loads the byte-level BPE tokenizer directly from an opened GGUF v3 file
+    /// (`tokenizer.ggml.tokens`, `tokenizer.ggml.token_type`, `tokenizer.ggml.merges`).
+    pub fn from_gguf(g: &crate::gguf::Gguf) -> Result<Self> {
+        use crate::gguf::MetaValue;
+        let tok_meta = g
+            .meta("tokenizer.ggml.tokens")
+            .ok_or_else(|| SmallTideError::InvalidModel("GGUF missing tokenizer.ggml.tokens".into()))?;
+        let type_meta = g
+            .meta("tokenizer.ggml.token_type")
+            .ok_or_else(|| SmallTideError::InvalidModel("GGUF missing tokenizer.ggml.token_type".into()))?;
+
+        let tokens: Vec<String> = match tok_meta {
+            MetaValue::Arr(xs) => xs
+                .iter()
+                .map(|v| v.as_str().map(|s| s.to_string()))
+                .collect::<Option<Vec<String>>>()
+                .ok_or_else(|| SmallTideError::InvalidModel("tokenizer.ggml.tokens not strings".into()))?,
+            _ => return Err(SmallTideError::InvalidModel("tokenizer.ggml.tokens not array".into())),
+        };
+        let token_types: Vec<u32> = match type_meta {
+            MetaValue::Arr(xs) => xs
+                .iter()
+                .map(|v| v.as_u64().map(|n| n as u32))
+                .collect::<Option<Vec<u32>>>()
+                .ok_or_else(|| SmallTideError::InvalidModel("tokenizer.ggml.token_type not u32".into()))?,
+            _ => return Err(SmallTideError::InvalidModel("tokenizer.ggml.token_type not array".into())),
+        };
+        if tokens.len() != token_types.len() {
+            return Err(SmallTideError::InvalidModel(format!(
+                "GGUF tokens ({}) != token_type ({})",
+                tokens.len(),
+                token_types.len()
+            )));
+        }
+
+        let mut vocab = HashMap::with_capacity(tokens.len());
+        let mut special_tokens = HashMap::new();
+        for (id, (tok, &tt)) in tokens.iter().zip(token_types.iter()).enumerate() {
+            let uid = id as u32;
+            vocab.insert(tok.clone(), uid);
+            if tt != 1 {
+                special_tokens.insert(tok.clone(), uid);
+            }
+        }
+        let id_to_token = tokens;
+
+        let mut merges = HashMap::new();
+        if let Some(MetaValue::Arr(xs)) = g.meta("tokenizer.ggml.merges") {
+            merges.reserve(xs.len());
+            for (rank, entry) in xs.iter().enumerate() {
+                if let Some(s) = entry.as_str() {
+                    if let Some((a, b)) = s.split_once(' ') {
+                        if let (Some(&ia), Some(&ib), Some(merged_str)) =
+                            (vocab.get(a), vocab.get(b), Some(format!("{a}{b}")))
+                        {
+                            if let Some(&im) = vocab.get(&merged_str) {
+                                merges.entry((ia, ib)).or_insert((rank as u32, im));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (byte_to_char, char_to_byte) = build_gpt2_byte_unicode();
+        let mut byte_ids = [0u32; 256];
+        for b in 0..256usize {
+            let ch = byte_to_char[b].to_string();
+            byte_ids[b] = *vocab.get(&ch).ok_or_else(|| {
+                SmallTideError::InvalidModel(format!("byte-level token for byte {b} missing"))
+            })?;
+        }
+        let mut id_bytes = vec![Vec::new(); id_to_token.len()];
+        for (id, tok) in id_to_token.iter().enumerate() {
+            if special_tokens.contains_key(tok) {
+                id_bytes[id] = tok.as_bytes().to_vec();
+            } else {
+                let mut v = Vec::with_capacity(tok.len());
+                for ch in tok.chars() {
+                    match char_to_byte.get(&ch) {
+                        Some(&b) => v.push(b),
+                        None => {
+                            let mut buf = [0u8; 4];
+                            v.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                }
+                id_bytes[id] = v;
+            }
+        }
+        Ok(Self {
+            vocab,
+            id_to_token,
+            merges,
+            special_tokens,
+            byte_to_char,
+            byte_ids,
+            id_bytes,
+        })
+    }
+
     /// Raw bytes of one token (a token may end in the middle of a UTF-8 character; use
     /// `Utf8Stream` to decode a token stream incrementally).
     pub fn token_bytes(&self, id: u32) -> &[u8] {

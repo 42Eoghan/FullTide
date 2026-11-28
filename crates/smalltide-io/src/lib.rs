@@ -2,6 +2,14 @@
 //! async expert reader, Safetensors & GGUF parsers, and optional 4 KB-aligned expert packer.
 
 pub mod dense_loader;
+pub mod gguf;
+pub mod gguf_chat;
+pub mod gguf_dense_loader;
+pub mod gguf_dequant;
+pub mod gguf_inspect;
+pub mod gguf_iq_tables;
+pub mod gguf_mapping;
+pub mod gguf_tokenizer;
 pub mod quant;
 pub mod safetensors;
 pub mod stide_pack;

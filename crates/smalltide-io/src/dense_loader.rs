@@ -13,8 +13,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// A row-major `[n_rows, k_cols]` dense matrix: either FP8 E4M3FN + per-row F32 scales
-/// (`is_bf16 = false`) or exact native BF16 (`is_bf16 = true`, `row_scales` empty).
+/// A row-major `[n_rows, k_cols]` dense matrix: FP8 E4M3FN + per-row F32 scales
+/// (`is_bf16 = false, is_q4_k = false`), exact native BF16 (`is_bf16 = true`), or
+/// native GGML Q4_K (`is_q4_k = true`, `144 B / 256`, `row_scales` empty).
 #[derive(Debug, Clone)]
 pub struct Fp8MatrixHost {
     pub n_rows: usize,
@@ -22,6 +23,7 @@ pub struct Fp8MatrixHost {
     pub data: Vec<u8>,
     pub row_scales: Vec<f32>,
     pub is_bf16: bool,
+    pub is_q4_k: bool,
 }
 
 impl Fp8MatrixHost {
@@ -485,6 +487,7 @@ pub fn read_dense_matrix(
                     data: raw,
                     row_scales: Vec::new(),
                     is_bf16: true,
+                    is_q4_k: false,
                 })
             } else {
                 let (data, row_scales) = quantize_bf16_bytes_to_fp8_rows(&raw, n_rows, k_cols);
@@ -494,6 +497,7 @@ pub fn read_dense_matrix(
                     data,
                     row_scales,
                     is_bf16: false,
+                    is_q4_k: false,
                 })
             }
         }
