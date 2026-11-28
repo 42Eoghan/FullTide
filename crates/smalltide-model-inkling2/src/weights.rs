@@ -10,11 +10,14 @@ pub struct Fp8MatrixGpu {
     pub data: DeviceBuf,
     pub row_scales: DeviceBuf,
     pub is_bf16: bool,
+    pub is_q4_k: bool,
+    pub is_swz: bool,
 }
 
 impl Fp8MatrixGpu {
     #[inline]
     pub fn seg(&self, x: DeviceBuf, y: DeviceBuf) -> GemvSegment {
+        debug_assert!(!self.is_q4_k, "Q4_K matrix cannot be passed to GemvSegment");
         GemvSegment {
             w: self.data,
             row_scales: (!self.is_bf16).then_some(self.row_scales),
@@ -23,13 +26,19 @@ impl Fp8MatrixGpu {
             n_rows: self.n_rows,
             k_cols: self.k_cols,
             is_bf16: self.is_bf16,
+            is_swz: self.is_swz,
         }
     }
 
     #[inline]
     pub fn gemv<B: ComputeBackend>(&self, b: &B, out: DeviceBuf, x: DeviceBuf, n_rows: usize, s: Stream) -> Result<()> {
-        if self.is_bf16 {
+        debug_assert!(n_rows <= self.n_rows);
+        if self.is_q4_k {
+            b.gemv_q4_k(out, x, self.data, n_rows, self.k_cols, s)
+        } else if self.is_bf16 {
             b.gemv_bf16(out, x, self.data, n_rows, self.k_cols, s)
+        } else if self.is_swz {
+            b.gemv_fp8_swz(out, x, self.data, self.row_scales, n_rows, self.k_cols, s)
         } else {
             b.gemv_fp8(out, x, self.data, self.row_scales, n_rows, self.k_cols, s)
         }
@@ -37,8 +46,13 @@ impl Fp8MatrixGpu {
 
     #[inline]
     pub fn gemm_rows<B: ComputeBackend>(&self, b: &B, y: DeviceBuf, x: DeviceBuf, rows: usize, n_rows: usize, s: Stream) -> Result<()> {
-        if self.is_bf16 {
+        debug_assert!(n_rows <= self.n_rows);
+        if self.is_q4_k {
+            b.gemv_q4_k_rows(y, x, self.data, rows, n_rows, self.k_cols, s)
+        } else if self.is_bf16 {
             b.gemm_bf16_rows(y, x, self.data, rows, n_rows, self.k_cols, s)
+        } else if self.is_swz {
+            b.gemm_fp8_rows_swz(y, x, self.data, self.row_scales, rows, n_rows, self.k_cols, s)
         } else {
             b.gemm_fp8_rows(y, x, self.data, self.row_scales, rows, n_rows, self.k_cols, s)
         }
@@ -46,8 +60,13 @@ impl Fp8MatrixGpu {
 
     #[inline]
     pub fn gemm_rows_decode<B: ComputeBackend>(&self, b: &B, y: DeviceBuf, x: DeviceBuf, rows: usize, n_rows: usize, s: Stream) -> Result<()> {
-        if self.is_bf16 {
+        debug_assert!(n_rows <= self.n_rows);
+        if self.is_q4_k {
+            b.gemv_q4_k_rows(y, x, self.data, rows, n_rows, self.k_cols, s)
+        } else if self.is_bf16 {
             b.gemm_bf16_rows(y, x, self.data, rows, n_rows, self.k_cols, s)
+        } else if self.is_swz {
+            b.gemm_fp8_rows_decode_swz(y, x, self.data, self.row_scales, rows, n_rows, self.k_cols, s)
         } else {
             b.gemm_fp8_rows_decode(y, x, self.data, self.row_scales, rows, n_rows, self.k_cols, s)
         }
@@ -145,12 +164,25 @@ impl<'a, B: ComputeBackend> Uploader<'a, B> {
     }
 
     pub(crate) fn upload_fp8(&self, m: &Fp8MatrixHost) -> Result<Fp8MatrixGpu> {
+        let is_swz = self.backend.supports_fp8_swz()
+            && !m.is_bf16
+            && !m.is_q4_k
+            && m.n_rows % 16 == 0
+            && m.k_cols % 32 == 0;
+        let data = if is_swz {
+            let swz = smalltide_io::quant::swizzle_fp8_16x32(&m.data, m.n_rows, m.k_cols);
+            self.upload_bytes(&swz)?
+        } else {
+            self.upload_bytes(&m.data)?
+        };
         Ok(Fp8MatrixGpu {
             n_rows: m.n_rows,
             k_cols: m.k_cols,
-            data: self.upload_bytes(&m.data)?,
+            data,
             row_scales: self.upload_f32(&m.row_scales)?,
             is_bf16: m.is_bf16,
+            is_q4_k: m.is_q4_k,
+            is_swz,
         })
     }
 

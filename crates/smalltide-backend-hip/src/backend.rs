@@ -155,6 +155,22 @@ impl HipBackend {
     }
 
     fn gemv_multi_impl(&self, segs: &[GemvSegment], rows: Option<u32>, stream: Stream) -> Result<()> {
+        if segs.is_empty() {
+            return Ok(());
+        }
+        let fused_swz_single = rows.is_none()
+            && segs.iter().any(|s| s.is_swz)
+            && segs.iter().all(|s| {
+                (s.is_swz && !s.is_bf16 && s.row_scales.is_some() && s.n_rows % 16 == 0 && s.k_cols % 32 == 0)
+                    || (!s.is_swz && !s.is_bf16 && s.row_scales.is_none())
+            });
+        if !fused_swz_single && segs.iter().any(|s| s.is_swz) && segs.iter().any(|s| !s.is_swz) {
+            let swz: Vec<GemvSegment> = segs.iter().copied().filter(|s| s.is_swz).collect();
+            let flat: Vec<GemvSegment> = segs.iter().copied().filter(|s| !s.is_swz).collect();
+            self.gemv_multi_impl(&swz, rows, stream)?;
+            return self.gemv_multi_impl(&flat, rows, stream);
+        }
+        let all_swz = fused_swz_single || segs.iter().all(|s| s.is_swz);
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct SegC {
@@ -174,11 +190,15 @@ impl HipBackend {
             total_rows: u32,
         }
         let empty = SegC { w: ptr::null(), scale: ptr::null(), x: ptr::null(), y: ptr::null_mut(), n_rows: 0, k_cols: 0, is_f32: 0, row_start: u32::MAX };
+        let no_wmma = std::env::var_os("SMALLTIDE_NO_WMMA_MULTI").is_some();
         for chunk in segs.chunks(8) {
             let mut a = ArgsC { seg: [empty; 8], n_seg: chunk.len() as u32, total_rows: 0 };
             for (i, sg) in chunk.iter().enumerate() {
                 if sg.k_cols % 16 != 0 {
                     return Err(SmallTideError::Backend { backend: "hip", message: format!("gemv_multi: k_cols {} not a multiple of 16", sg.k_cols) });
+                }
+                if all_swz && !fused_swz_single && (sg.is_bf16 || sg.row_scales.is_none() || sg.n_rows % 16 != 0 || sg.k_cols % 32 != 0) {
+                    return Err(SmallTideError::Backend { backend: "hip", message: format!("gemv_multi_swz: invalid segment n={} k={}", sg.n_rows, sg.k_cols) });
                 }
                 a.seg[i] = SegC {
                     w: self.dev_ptr(sg.w)? as *const c_void,
@@ -187,27 +207,46 @@ impl HipBackend {
                     y: self.dev_ptr(sg.y)?,
                     n_rows: sg.n_rows as u32,
                     k_cols: sg.k_cols as u32,
-                    is_f32: if sg.is_bf16 { 2 } else { sg.row_scales.is_none() as u32 },
+                    is_f32: if sg.is_swz { 3 } else if sg.is_bf16 { 2 } else { sg.row_scales.is_none() as u32 },
                     row_start: a.total_rows,
                 };
-                a.total_rows += sg.n_rows as u32;
+                if fused_swz_single {
+                    a.total_rows += (sg.n_rows as u32).div_ceil(16) * 16;
+                } else {
+                    a.total_rows += sg.n_rows as u32;
+                }
             }
             match rows {
                 None => {
                     let mut args = [p(&mut a)];
-                    self.launch(self.kernels.gemv_multi, (a.total_rows.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_multi)")?;
+                    if all_swz {
+                        self.launch(self.kernels.gemv_multi_swz, (a.total_rows.div_ceil(16), 1, 1), 128, &mut args, stream, "launch(gemv_multi_swz)")?;
+                    } else {
+                        self.launch(self.kernels.gemv_multi, (a.total_rows.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_multi)")?;
+                    }
                 }
                 Some(r) => {
                     let mut rr = r;
                     let mut args = [p(&mut a), p(&mut rr)];
-                    let no_wmma = std::env::var_os("SMALLTIDE_NO_WMMA_MULTI").is_some();
                     let can_wmma_fp8 = r >= 4
                         && !no_wmma
                         && chunk.iter().all(|sg| !sg.is_bf16 && sg.row_scales.is_some() && sg.n_rows % 16 == 0 && sg.k_cols % 32 == 0);
-                    let can_wmma_bf16 = r >= 4
+                    let can_wmma_bf16 = !all_swz
+                        && r >= 4
                         && !no_wmma
                         && chunk.iter().all(|sg| sg.is_bf16 && sg.n_rows % 16 == 0 && sg.k_cols % 32 == 0);
-                    if can_wmma_fp8 {
+                    if all_swz {
+                        if can_wmma_fp8 {
+                            if r <= 16 {
+                                self.launch(self.kernels.gemv_multi_wmma_swz, (a.total_rows.div_ceil(32), 1, 1), 64, &mut args, stream, "launch(gemv_multi_wmma_swz)")?;
+                            } else {
+                                let kfn = if r <= 32 { self.kernels.gemv_multi_wmma_m32_swz } else { self.kernels.gemv_multi_wmma_m64_swz };
+                                self.launch(kfn, (a.total_rows.div_ceil(32), 1, 1), 64, &mut args, stream, "launch(gemv_multi_wmma_swz)")?;
+                            }
+                        } else {
+                            self.launch(self.kernels.gemv_multi_rows_swz, (a.total_rows.div_ceil(16), 1, 1), 128, &mut args, stream, "launch(gemv_multi_rows_swz)")?;
+                        }
+                    } else if can_wmma_fp8 {
                         let kfn = if r <= 16 {
                             self.kernels.gemv_multi_wmma
                         } else if r <= 32 {
@@ -418,7 +457,7 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn, gguf_moe_w13_decode_iq1s, gguf_moe_w13_decode_iq2xxs, gguf_moe_w13_decode_iq2xs, gguf_moe_w13_decode_iq2s, gguf_moe_w13_decode_iq3xxs, gguf_moe_w13_decode_iq3s, gguf_moe_w2_decode_mxfp4, gguf_moe_w2_decode_nvfp4, gguf_moe_w2_decode_q20, gguf_moe_w2_decode_iq4nl, gguf_moe_post_decode, gguf_moe_w13_grouped, gguf_moe_w2_grouped, gemv_q4_k_f32, gemv_q4_k_rows_f32, gguf_moe_group_rows_m64, gguf_moe_w13_wmma_m64_iq1s, gguf_moe_w13_wmma_m64_iq2xxs, gguf_moe_w13_wmma_m64_iq2xs, gguf_moe_w13_wmma_m64_iq2s, gguf_moe_w13_wmma_m64_iq3xxs, gguf_moe_w13_wmma_m64_iq3s, gguf_moe_w2_wmma_m64_mxfp4, gguf_moe_w2_wmma_m64_nvfp4, gguf_moe_w2_wmma_m64_q20, gguf_moe_w2_wmma_m64_iq4nl, gemv_fp8_swz, gemv_multi_swz, gemv_multi_rows_swz, gemv_multi_wmma_swz, gemv_multi_wmma_m32_swz, gemv_multi_wmma_m64_swz, gemm_fp8_rows_wmma_small_swz, gemm_fp8_rows_wmma_swz, gemm_fp8_rows_wmma_x16_swz, gemm_fp8_rows_wmma_x16_m32_swz, gemm_fp8_rows_wmma_x16_m64_swz, gemv_fp8_rows_swz)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -1727,6 +1766,7 @@ impl ComputeBackend for HipBackend {
         let mut d_vs = self.dev_ptr(v_scales)?;
         let mut d_rel = self.opt_dev_ptr(rel_table)?;
         let mut d_sink = self.opt_dev_ptr(sink_logit)?;
+        let mut d_gate = self.opt_dev_ptr(params.gate)?;
         let s = self.raw_stream(stream)?;
 
         let mut nq_arg = params.n_q_heads as u32;
@@ -1763,12 +1803,13 @@ impl ComputeBackend for HipBackend {
             &mut d_pt as *mut _ as *mut c_void,
             &mut vq4_arg as *mut _ as *mut c_void,
         ];
-        let mut p2: [*mut c_void; 7] = [
+        let mut p2: [*mut c_void; 8] = [
             &mut d_out as *mut _ as *mut c_void,
             &mut d_po as *mut _ as *mut c_void,
             &mut d_pm as *mut _ as *mut c_void,
             &mut d_pl as *mut _ as *mut c_void,
             &mut d_sink as *mut _ as *mut c_void,
+            &mut d_gate as *mut _ as *mut c_void,
             &mut nq_arg as *mut _ as *mut c_void,
             &mut splits_arg as *mut _ as *mut c_void,
         ];
@@ -2126,6 +2167,80 @@ impl ComputeBackend for HipBackend {
         self.launch(self.kernels.gemv_fp8_rows, (n.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_fp8_rows)")
     }
 
+    fn supports_fp8_swz(&self) -> bool {
+        std::env::var_os("SMALLTIDE_NO_FP8_SWZ").is_none()
+            && std::env::var_os("SMALLTIDE_GEMM_SCALAR").is_none()
+    }
+
+    fn gemv_fp8_swz(&self, out: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf,
+        n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
+        let min_w = n_rows.div_ceil(16) * 16 * k_cols;
+        if n_rows == 0 || k_cols % 32 != 0 || w_fp8.size_bytes < min_w {
+            return Err(SmallTideError::Backend { backend: "hip", message: format!("gemv_fp8_swz: invalid shape {n_rows}x{k_cols} (w_bytes={})", w_fp8.size_bytes) });
+        }
+        let (mut a, mut b, mut c, mut d) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+        let (mut n, mut k) = (n_rows as u32, k_cols as u32);
+        let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut d), p(&mut n), p(&mut k)];
+        self.launch(self.kernels.gemv_fp8_swz, (n.div_ceil(16), 1, 1), 128, &mut args, stream, "launch(gemv_fp8_swz)")
+    }
+
+    fn gemm_fp8_rows_swz(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf,
+        rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
+        let min_w = n_rows.div_ceil(16) * 16 * k_cols;
+        if n_rows == 0 || k_cols % 32 != 0 || w_fp8.size_bytes < min_w {
+            return Err(SmallTideError::Backend { backend: "hip", message: format!("gemm_fp8_rows_swz: invalid shape {n_rows}x{k_cols} (w_bytes={})", w_fp8.size_bytes) });
+        }
+        let (mut a, mut b, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(x)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut d), p(&mut m), p(&mut n), p(&mut k)];
+        if rows <= 16 {
+            return self.launch(self.kernels.gemm_fp8_rows_wmma_small_swz, (n.div_ceil(64), 1, 1), 128, &mut args, stream, "launch(gemm_fp8_rows_wmma_small_swz)");
+        }
+        if std::env::var_os("SMALLTIDE_GEMM_NO_X16").is_none() {
+            let need = rows * k_cols * 2;
+            let x16 = {
+                let mut g = self.gemm_x16.lock().unwrap();
+                if g.map_or(true, |buf| buf.size_bytes < need) {
+                    if let Some(old) = g.take() {
+                        self.sync_stream(stream)?;
+                        self.free_device(old)?;
+                    }
+                    *g = Some(self.alloc_device(need)?);
+                }
+                g.unwrap()
+            };
+            self.f32_to_f16(x16, x, rows * k_cols, stream)?;
+            let mut xh = self.dev_ptr(x16)?;
+            let mut args16 = [p(&mut a), p(&mut xh), p(&mut c), p(&mut d), p(&mut m), p(&mut n), p(&mut k)];
+            if rows <= 32 {
+                return self.launch(self.kernels.gemm_fp8_rows_wmma_x16_m32_swz, (n.div_ceil(32), 1, 1), 64, &mut args16, stream, "launch(gemm_fp8_rows_wmma_x16_m32_swz)");
+            }
+            if rows <= 64 || n_rows <= 512 {
+                return self.launch(self.kernels.gemm_fp8_rows_wmma_x16_m64_swz, (n.div_ceil(32), m.div_ceil(64), 1), 64, &mut args16, stream, "launch(gemm_fp8_rows_wmma_x16_m64_swz)");
+            }
+            return self.launch(self.kernels.gemm_fp8_rows_wmma_x16_swz, (n.div_ceil(64), m.div_ceil(64), 1), 64, &mut args16, stream, "launch(gemm_fp8_rows_wmma_x16_swz)");
+        }
+        self.launch(self.kernels.gemm_fp8_rows_wmma_swz, (n.div_ceil(64), m.div_ceil(128), 1), 256, &mut args, stream, "launch(gemm_fp8_rows_wmma_swz)")
+    }
+
+    fn gemm_fp8_rows_decode_swz(&self, y: DeviceBuf, x: DeviceBuf, w_fp8: DeviceBuf, row_scales: DeviceBuf,
+        rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
+        if rows > 8 {
+            return self.gemm_fp8_rows_swz(y, x, w_fp8, row_scales, rows, n_rows, k_cols, stream);
+        }
+        let min_w = n_rows.div_ceil(16) * 16 * k_cols;
+        if n_rows == 0 || k_cols % 32 != 0 || w_fp8.size_bytes < min_w {
+            return Err(SmallTideError::Backend { backend: "hip", message: format!("gemm_fp8_rows_decode_swz: invalid shape {n_rows}x{k_cols} (w_bytes={})", w_fp8.size_bytes) });
+        }
+        let (mut a, mut b, mut c, mut d) = (self.dev_ptr(y)?, self.dev_ptr(x)?, self.dev_ptr(w_fp8)?, self.dev_ptr(row_scales)?);
+        let (mut m, mut n, mut k) = (rows as u32, n_rows as u32, k_cols as u32);
+        let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut d), p(&mut m), p(&mut n), p(&mut k)];
+        if rows >= 4 && std::env::var_os("SMALLTIDE_NO_WMMA_DECODE").is_none() {
+            return self.launch(self.kernels.gemm_fp8_rows_wmma_small_swz, (n.div_ceil(64), 1, 1), 128, &mut args, stream, "launch(gemm_fp8_rows_wmma_small_swz)");
+        }
+        self.launch(self.kernels.gemv_fp8_rows_swz, (n.div_ceil(16), 1, 1), 128, &mut args, stream, "launch(gemv_fp8_rows_swz)")
+    }
+
     fn gemv_bf16(&self, out: DeviceBuf, x: DeviceBuf, w_bf16: DeviceBuf,
         n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
         let (mut a, mut b, mut c) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w_bf16)?);
@@ -2164,6 +2279,48 @@ impl ComputeBackend for HipBackend {
             let (mut m, mut n, mut k) = (take as u32, n_rows as u32, k_cols as u32);
             let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut m), p(&mut n), p(&mut k)];
             self.launch(self.kernels.gemv_bf16_rows, (n.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_bf16_rows)")?;
+            off += take;
+        }
+        Ok(())
+    }
+
+    fn gemv_q4_k(&self, out: DeviceBuf, x: DeviceBuf, w_q4k: DeviceBuf,
+        n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
+        if k_cols % 256 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!("gemv_q4_k: k_cols {k_cols} is not a multiple of 256"),
+            });
+        }
+        let (mut a, mut b, mut c) = (self.dev_ptr(out)?, self.dev_ptr(x)?, self.dev_ptr(w_q4k)?);
+        let (mut n, mut k) = (n_rows as u32, k_cols as u32);
+        let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut n), p(&mut k)];
+        self.launch(self.kernels.gemv_q4_k_f32, (n.div_ceil(8), 1, 1), 128, &mut args, stream, "launch(gemv_q4_k_f32)")
+    }
+
+    fn gemv_q4_k_rows(&self, y: DeviceBuf, x: DeviceBuf, w_q4k: DeviceBuf,
+        rows: usize, n_rows: usize, k_cols: usize, stream: Stream) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if k_cols % 256 != 0 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!("gemv_q4_k_rows: k_cols {k_cols} is not a multiple of 256"),
+            });
+        }
+        if rows == 1 {
+            return self.gemv_q4_k(y, x, w_q4k, n_rows, k_cols, stream);
+        }
+        let mut off = 0usize;
+        while off < rows {
+            let take = (rows - off).min(8);
+            let ys = y.slice(off * n_rows * 4, take * n_rows * 4);
+            let xs = x.slice(off * k_cols * 4, take * k_cols * 4);
+            let (mut a, mut b, mut c) = (self.dev_ptr(ys)?, self.dev_ptr(xs)?, self.dev_ptr(w_q4k)?);
+            let (mut m, mut n, mut k) = (take as u32, n_rows as u32, k_cols as u32);
+            let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut m), p(&mut n), p(&mut k)];
+            self.launch(self.kernels.gemv_q4_k_rows_f32, (n.div_ceil(4), 1, 1), 128, &mut args, stream, "launch(gemv_q4_k_rows_f32)")?;
             off += take;
         }
         Ok(())
@@ -2760,7 +2917,7 @@ impl ComputeBackend for HipBackend {
         let (mut a, mut b, mut c) = (self.dev_ptr(route)?, self.dev_ptr(logits)?, self.opt_dev_ptr(bias)?);
         let (mut rs, mut st) = (route_scale, row_stride_words as u32);
         let mut args = [p(&mut a), p(&mut b), p(&mut c), p(&mut rs), p(&mut st)];
-        self.launch(self.kernels.router_topk8_rows, (rows as u32, 1, 1), 128, &mut args, stream, "launch(router_topk8_rows)")
+        self.launch(self.kernels.router_topk8_rows, (rows as u32, 1, 1), 32, &mut args, stream, "launch(router_topk8_rows)")
     }
 
     fn loop_control_prep_rows(&self, out: DeviceBuf, cur: DeviceBuf, msg: DeviceBuf, hidden: usize,
@@ -2880,6 +3037,449 @@ impl ComputeBackend for HipBackend {
         let (mut k, mut h) = (top_k as u32, hidden as u32);
         let mut args = [p(&mut a), p(&mut bt), p(&mut c), p(&mut d), p(&mut e), p(&mut k), p(&mut f), p(&mut g), p(&mut r), p(&mut h)];
         self.launch(self.kernels.moe_post_decode, (h.div_ceil(256), 1, 1), 256, &mut args, stream, "launch(moe_post_decode)")
+    }
+
+    fn gguf_moe_decode_experts(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        w13_layer: DeviceBuf,
+        w13_scales: DeviceBuf,
+        w2_layer: DeviceBuf,
+        w2_scales: DeviceBuf,
+        topk_ids: DeviceBuf,
+        w13_type: u32,
+        w13_stride: usize,
+        w2_type: u32,
+        w2_stride: usize,
+        hidden: usize,
+        inter: usize,
+        top_k: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut p_mid, mut p_x, mut p_w13, mut p_s13, mut p_ids) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w13_layer)?,
+            self.dev_ptr(w13_scales)?,
+            self.dev_ptr(topk_ids)?,
+        );
+        let (mut st13, mut h, mut i, mut gc, mut uc) = (
+            w13_stride as u64,
+            hidden as u32,
+            inter as u32,
+            4.0f32,
+            25.0f32,
+        );
+        let k = top_k as u32;
+        let mut args13 = [
+            p(&mut p_mid),
+            p(&mut p_x),
+            p(&mut p_w13),
+            p(&mut p_s13),
+            p(&mut p_ids),
+            p(&mut st13),
+            p(&mut h),
+            p(&mut i),
+            p(&mut gc),
+            p(&mut uc),
+        ];
+        let (k_w13, n_w13) = match w13_type {
+            19 => (self.kernels.gguf_moe_w13_decode_iq1s, "launch(gguf_moe_w13_decode_iq1s)"),
+            16 => (self.kernels.gguf_moe_w13_decode_iq2xxs, "launch(gguf_moe_w13_decode_iq2xxs)"),
+            17 => (self.kernels.gguf_moe_w13_decode_iq2xs, "launch(gguf_moe_w13_decode_iq2xs)"),
+            22 => (self.kernels.gguf_moe_w13_decode_iq2s, "launch(gguf_moe_w13_decode_iq2s)"),
+            18 => (self.kernels.gguf_moe_w13_decode_iq3xxs, "launch(gguf_moe_w13_decode_iq3xxs)"),
+            21 => (self.kernels.gguf_moe_w13_decode_iq3s, "launch(gguf_moe_w13_decode_iq3s)"),
+            other => {
+                return Err(SmallTideError::Backend {
+                    backend: "hip",
+                    message: format!("gguf_moe_decode_experts: unsupported w13 ggml_type {other}"),
+                });
+            }
+        };
+        self.launch(
+            k_w13,
+            (i.div_ceil(16), k, 1),
+            256,
+            &mut args13,
+            stream,
+            n_w13,
+        )?;
+
+        let (mut p_tmp, mut p_mid2, mut p_w2, mut p_s2, mut p_ids2) = (
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(mid)?,
+            self.dev_ptr(w2_layer)?,
+            self.dev_ptr(w2_scales)?,
+            self.dev_ptr(topk_ids)?,
+        );
+        let mut st2 = w2_stride as u64;
+        let mut args2 = [
+            p(&mut p_tmp),
+            p(&mut p_mid2),
+            p(&mut p_w2),
+            p(&mut p_s2),
+            p(&mut p_ids2),
+            p(&mut st2),
+            p(&mut h),
+            p(&mut i),
+        ];
+        let (k_w2, n_w2) = match w2_type {
+            39 => (self.kernels.gguf_moe_w2_decode_mxfp4, "launch(gguf_moe_w2_decode_mxfp4)"),
+            40 => (self.kernels.gguf_moe_w2_decode_nvfp4, "launch(gguf_moe_w2_decode_nvfp4)"),
+            42 => (self.kernels.gguf_moe_w2_decode_q20, "launch(gguf_moe_w2_decode_q20)"),
+            20 => (self.kernels.gguf_moe_w2_decode_iq4nl, "launch(gguf_moe_w2_decode_iq4nl)"),
+            other => {
+                return Err(SmallTideError::Backend {
+                    backend: "hip",
+                    message: format!("gguf_moe_decode_experts: unsupported w2 ggml_type {other}"),
+                });
+            }
+        };
+        self.launch(
+            k_w2,
+            (h.div_ceil(64), k, 1),
+            256,
+            &mut args2,
+            stream,
+            n_w2,
+        )
+    }
+
+    fn gguf_moe_decode_post(
+        &self,
+        out: DeviceBuf,
+        tmp: DeviceBuf,
+        topk_weights: DeviceBuf,
+        top_k: usize,
+        sconv: Option<(DeviceBuf, DeviceBuf, DeviceBuf)>,
+        hidden: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let (mut p_out, mut p_tmp, mut p_w) = (
+            self.dev_ptr(out)?,
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(topk_weights)?,
+        );
+        let (mut f, mut g, mut r) = match sconv {
+            Some((state, w, residual)) => (
+                self.dev_ptr(state)?,
+                self.dev_ptr(w)?,
+                self.dev_ptr(residual)?,
+            ),
+            None => (ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+        };
+        let (mut k, mut h) = (top_k as u32, hidden as u32);
+        let mut args = [
+            p(&mut p_out),
+            p(&mut p_tmp),
+            p(&mut p_w),
+            p(&mut k),
+            p(&mut f),
+            p(&mut g),
+            p(&mut r),
+            p(&mut h),
+        ];
+        self.launch(
+            self.kernels.gguf_moe_post_decode,
+            (h.div_ceil(256), 1, 1),
+            256,
+            &mut args,
+            stream,
+            "launch(gguf_moe_post_decode)",
+        )
+    }
+
+    fn gguf_moe_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        w13_layer: DeviceBuf,
+        w13_scales: DeviceBuf,
+        w2_layer: DeviceBuf,
+        w2_scales: DeviceBuf,
+        work: DeviceBuf,
+        pairs: DeviceBuf,
+        n_work: usize,
+        w13_type: u32,
+        w13_stride: usize,
+        w2_type: u32,
+        w2_stride: usize,
+        hidden: usize,
+        inter: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_work == 0 {
+            return Ok(());
+        }
+        let nw = n_work as u32;
+        let (mut p_mid, mut p_x, mut p_w13, mut p_s13, mut p_work, mut p_pairs) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(x)?,
+            self.dev_ptr(w13_layer)?,
+            self.dev_ptr(w13_scales)?,
+            self.dev_ptr(work)?,
+            self.dev_ptr(pairs)?,
+        );
+        let (mut t13, mut st13, mut h, mut i, mut gc, mut uc) = (
+            w13_type,
+            w13_stride as u64,
+            hidden as u32,
+            inter as u32,
+            4.0f32,
+            25.0f32,
+        );
+        let mut args13 = [
+            p(&mut p_mid),
+            p(&mut p_x),
+            p(&mut p_w13),
+            p(&mut p_s13),
+            p(&mut p_work),
+            p(&mut p_pairs),
+            p(&mut t13),
+            p(&mut st13),
+            p(&mut h),
+            p(&mut i),
+            p(&mut gc),
+            p(&mut uc),
+        ];
+        self.launch(
+            self.kernels.gguf_moe_w13_grouped,
+            (i.div_ceil(128), nw, 1),
+            256,
+            &mut args13,
+            stream,
+            "launch(gguf_moe_w13_grouped)",
+        )?;
+
+        let (mut p_tmp, mut p_mid2, mut p_w2, mut p_s2, mut p_work2, mut p_pairs2) = (
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(mid)?,
+            self.dev_ptr(w2_layer)?,
+            self.dev_ptr(w2_scales)?,
+            self.dev_ptr(work)?,
+            self.dev_ptr(pairs)?,
+        );
+        let (mut t2, mut st2) = (w2_type, w2_stride as u64);
+        let mut args2 = [
+            p(&mut p_tmp),
+            p(&mut p_mid2),
+            p(&mut p_w2),
+            p(&mut p_s2),
+            p(&mut p_work2),
+            p(&mut p_pairs2),
+            p(&mut t2),
+            p(&mut st2),
+            p(&mut h),
+            p(&mut i),
+        ];
+        self.launch(
+            self.kernels.gguf_moe_w2_grouped,
+            (h.div_ceil(128), nw, 1),
+            256,
+            &mut args2,
+            stream,
+            "launch(gguf_moe_w2_grouped)",
+        )
+    }
+
+    fn gguf_moe_grouped_wmma(
+        &self,
+        mid16: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        x16_scratch: DeviceBuf,
+        w13_layer: DeviceBuf,
+        w13_scales: DeviceBuf,
+        w2_layer: DeviceBuf,
+        w2_scales: DeviceBuf,
+        work: DeviceBuf,
+        pairs: DeviceBuf,
+        rows: usize,
+        n_work: usize,
+        w13_type: u32,
+        w13_stride: usize,
+        w2_type: u32,
+        w2_stride: usize,
+        hidden: usize,
+        inter: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if n_work == 0 || rows == 0 {
+            return Ok(());
+        }
+        // 1. Convert f32 activations [rows, hidden] -> f16 once into x16_scratch
+        let mut n_x = (rows * hidden) as u32;
+        let (mut p_x16, mut p_x) = (self.dev_ptr(x16_scratch)?, self.dev_ptr(x)?);
+        let mut cargs = [p(&mut p_x16), p(&mut p_x), p(&mut n_x)];
+        self.launch(
+            self.kernels.f32_to_f16,
+            (n_x.div_ceil(1024), 1, 1),
+            256,
+            &mut cargs,
+            stream,
+            "launch(f32_to_f16)",
+        )?;
+
+        // 2. WMMA grouped w13 + SiTU -> mid16
+        let nw = n_work as u32;
+        let (mut p_mid, mut p_x16_2, mut p_w13, mut p_s13, mut p_work, mut p_pairs) = (
+            self.dev_ptr(mid16)?,
+            self.dev_ptr(x16_scratch)?,
+            self.dev_ptr(w13_layer)?,
+            self.dev_ptr(w13_scales)?,
+            self.dev_ptr(work)?,
+            self.dev_ptr(pairs)?,
+        );
+        let (mut st13, mut h, mut i, mut gc, mut uc) = (
+            w13_stride as u64,
+            hidden as u32,
+            inter as u32,
+            4.0f32,
+            25.0f32,
+        );
+        let mut args13 = [
+            p(&mut p_mid),
+            p(&mut p_x16_2),
+            p(&mut p_w13),
+            p(&mut p_s13),
+            p(&mut p_work),
+            p(&mut p_pairs),
+            p(&mut st13),
+            p(&mut h),
+            p(&mut i),
+            p(&mut gc),
+            p(&mut uc),
+        ];
+        let (k_w13, n_w13) = match w13_type {
+            19 => (self.kernels.gguf_moe_w13_wmma_m64_iq1s, "launch(gguf_moe_w13_wmma_m64_iq1s)"),
+            16 => (self.kernels.gguf_moe_w13_wmma_m64_iq2xxs, "launch(gguf_moe_w13_wmma_m64_iq2xxs)"),
+            17 => (self.kernels.gguf_moe_w13_wmma_m64_iq2xs, "launch(gguf_moe_w13_wmma_m64_iq2xs)"),
+            22 => (self.kernels.gguf_moe_w13_wmma_m64_iq2s, "launch(gguf_moe_w13_wmma_m64_iq2s)"),
+            18 => (self.kernels.gguf_moe_w13_wmma_m64_iq3xxs, "gguf_moe_w13_wmma_m64_iq3xxs"),
+            21 => (self.kernels.gguf_moe_w13_wmma_m64_iq3s, "gguf_moe_w13_wmma_m64_iq3s"),
+            other => {
+                return Err(SmallTideError::Backend {
+                    backend: "hip",
+                    message: format!("gguf_moe_grouped_wmma: unsupported w13 ggml_type {other}"),
+                });
+            }
+        };
+        self.launch(k_w13, (i.div_ceil(16), nw, 1), 128, &mut args13, stream, n_w13)?;
+
+        // 3. WMMA grouped w2 -> unweighted f32 tmp
+        let (mut p_tmp, mut p_mid2, mut p_w2, mut p_s2, mut p_work2, mut p_pairs2) = (
+            self.dev_ptr(tmp)?,
+            self.dev_ptr(mid16)?,
+            self.dev_ptr(w2_layer)?,
+            self.dev_ptr(w2_scales)?,
+            self.dev_ptr(work)?,
+            self.dev_ptr(pairs)?,
+        );
+        let mut st2 = w2_stride as u64;
+        let mut args2 = [
+            p(&mut p_tmp),
+            p(&mut p_mid2),
+            p(&mut p_w2),
+            p(&mut p_s2),
+            p(&mut p_work2),
+            p(&mut p_pairs2),
+            p(&mut st2),
+            p(&mut h),
+            p(&mut i),
+        ];
+        let (k_w2, n_w2) = match w2_type {
+            39 => (self.kernels.gguf_moe_w2_wmma_m64_mxfp4, "launch(gguf_moe_w2_wmma_m64_mxfp4)"),
+            40 => (self.kernels.gguf_moe_w2_wmma_m64_nvfp4, "launch(gguf_moe_w2_wmma_m64_nvfp4)"),
+            42 => (self.kernels.gguf_moe_w2_wmma_m64_q20, "launch(gguf_moe_w2_wmma_m64_q20)"),
+            20 => (self.kernels.gguf_moe_w2_wmma_m64_iq4nl, "gguf_moe_w2_wmma_m64_iq4nl"),
+            other => {
+                return Err(SmallTideError::Backend {
+                    backend: "hip",
+                    message: format!("gguf_moe_grouped_wmma: unsupported w2 ggml_type {other}"),
+                });
+            }
+        };
+        self.launch(k_w2, (h.div_ceil(32), nw, 1), 128, &mut args2, stream, n_w2)
+    }
+
+    fn gguf_moe_grouped_wmma_gpu_plan(
+        &self,
+        mid16: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        x16_scratch: DeviceBuf,
+        route: DeviceBuf,
+        desc: DeviceBuf,
+        w13_layer: DeviceBuf,
+        w13_scales: DeviceBuf,
+        w2_layer: DeviceBuf,
+        w2_scales: DeviceBuf,
+        rows: usize,
+        w13_type: u32,
+        w13_stride: usize,
+        w2_type: u32,
+        w2_stride: usize,
+        hidden: usize,
+        inter: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 1024 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!("gguf_moe_grouped_wmma_gpu_plan: rows={rows} > 1024"),
+            });
+        }
+        let np_total = rows * 8;
+        let max_work = if np_total <= 128 {
+            np_total
+        } else {
+            128 + (np_total - 128) / 64
+        };
+        let work_buf = desc.slice(0, max_work * 16);
+        let pairs_buf = desc.slice(4096, desc.size_bytes - 4096);
+        let (mut p_w, mut p_pr, mut p_rt) = (
+            self.dev_ptr(work_buf)?,
+            self.dev_ptr(pairs_buf)?,
+            self.dev_ptr(route)?,
+        );
+        let (mut nr, mut mw) = (rows as u32, max_work as u32);
+        let mut gargs = [p(&mut p_w), p(&mut p_pr), p(&mut p_rt), p(&mut nr), p(&mut mw)];
+        self.launch(
+            self.kernels.gguf_moe_group_rows_m64,
+            (1, 1, 1),
+            256,
+            &mut gargs,
+            stream,
+            "launch(gguf_moe_group_rows_m64)",
+        )?;
+        self.gguf_moe_grouped_wmma(
+            mid16,
+            tmp,
+            x,
+            x16_scratch,
+            w13_layer,
+            w13_scales,
+            w2_layer,
+            w2_scales,
+            work_buf,
+            pairs_buf,
+            rows,
+            max_work,
+            w13_type,
+            w13_stride,
+            w2_type,
+            w2_stride,
+            hidden,
+            inter,
+            stream,
+        )
     }
 
     fn attn_prep_decode(&self, pp: AttnPrepParams, stream: Stream) -> Result<()> {
@@ -3130,6 +3730,7 @@ impl ComputeBackend for HipBackend {
                     n_rows: sg.n_rows,
                     k_cols: sg.k_cols,
                     is_bf16: sg.is_bf16,
+                    is_swz: sg.is_swz,
                 })
                 .collect();
             self.gemv_multi_impl(&sliced, Some(take as u32), stream)?;
@@ -3156,4 +3757,365 @@ impl ComputeBackend for HipBackend {
 #[inline]
 fn p<T>(v: &mut T) -> *mut c_void {
     v as *mut T as *mut c_void
+}
+
+#[cfg(test)]
+mod swz_tests {
+    use super::HipBackend;
+    use smalltide_core::{backend::GemvSegment, ComputeBackend, DeviceBuf, QueueKind, Stream};
+    use std::time::Instant;
+
+    fn swizzle_16x32(src: &[u8], n_rows: usize, k_cols: usize) -> Vec<u8> {
+        let n_tiles = n_rows / 16;
+        let k_tiles = k_cols / 32;
+        let mut dst = vec![0u8; src.len()];
+        for nt in 0..n_tiles {
+            for kt in 0..k_tiles {
+                for l in 0..32 {
+                    let row = nt * 16 + (l & 15);
+                    let col0 = kt * 32 + ((l >> 4) << 4);
+                    let d_off = (nt * k_tiles + kt) * 512 + l * 16;
+                    let s_off = row * k_cols + col0;
+                    dst[d_off..d_off + 16].copy_from_slice(&src[s_off..s_off + 16]);
+                }
+            }
+        }
+        dst
+    }
+
+    fn upload_bytes(b: &HipBackend, bytes: &[u8], s: Stream) -> DeviceBuf {
+        let dev = b.alloc_device(bytes.len().max(4)).unwrap();
+        let st = b.alloc_pinned(bytes.len().max(4)).unwrap();
+        unsafe { b.pinned_as_mut_slice(st).unwrap()[..bytes.len()].copy_from_slice(bytes); }
+        b.memcpy_h2d_async(dev, 0, st, 0, bytes.len(), s).unwrap();
+        b.sync_stream(s).unwrap();
+        b.free_pinned(st).unwrap();
+        dev
+    }
+
+    fn upload_f32(b: &HipBackend, vals: &[f32], s: Stream) -> DeviceBuf {
+        let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+        upload_bytes(b, bytes, s)
+    }
+
+    fn download_f32(b: &HipBackend, buf: DeviceBuf, len: usize, s: Stream) -> Vec<f32> {
+        let mut raw = vec![0u8; len * 4];
+        b.memcpy_d2h_sync(&mut raw, buf, 0, s).unwrap();
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b.iter()).map(|(&x, &y)| (x - y).abs()).fold(0.0f32, f32::max)
+    }
+
+    fn gen_fp8_matrix(n_rows: usize, k_cols: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+        // Valid non-NaN OCP FP8 E4M3FN bytes + positive per-row scales.
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut w = Vec::with_capacity(n_rows * k_cols);
+        for _ in 0..(n_rows * k_cols) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            let mut byte = ((s >> 56) as u8) & 0xBF; // avoid +/-inf/NaN pattern 0x7F/0xFF
+            if (byte & 0x7F) == 0x7F { byte = 0x7E; }
+            w.push(byte);
+        }
+        let sc: Vec<f32> = (0..n_rows).map(|r| 0.01 + ((r % 17) as f32) * 0.002).collect();
+        (w, sc)
+    }
+
+    fn gen_f32_vec(len: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed ^ 0xBF58_476D_1CE4_E5B9;
+        (0..len).map(|_| {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            (((s >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0
+        }).collect()
+    }
+
+    #[test]
+    fn fp8_swz_matches_flat_all_paths() {
+        let b = HipBackend::new(0).expect("HipBackend::new");
+        let s = b.create_stream(QueueKind::Compute).expect("stream");
+
+        // 1. Exact parity across shapes & all execution paths
+        for &(n_rows, k_cols) in &[(32usize, 96usize), (64, 2304), (2304, 3072), (3072, 2304), (2304, 64)] {
+            let (w_flat, sc) = gen_fp8_matrix(n_rows, k_cols, (n_rows * 1009 + k_cols) as u64);
+            let w_swz = swizzle_16x32(&w_flat, n_rows, k_cols);
+            let dw_flat = upload_bytes(&b, &w_flat, s);
+            let dw_swz = upload_bytes(&b, &w_swz, s);
+            let dsc = upload_f32(&b, &sc, s);
+
+            // T=1 single-row gemv_fp8
+            let x1 = gen_f32_vec(k_cols, 11);
+            let dx1 = upload_f32(&b, &x1, s);
+            let dy_f = b.alloc_device(n_rows * 4).unwrap();
+            let dy_s = b.alloc_device(n_rows * 4).unwrap();
+            b.gemv_fp8(dy_f, dx1, dw_flat, dsc, n_rows, k_cols, s).unwrap();
+            b.gemv_fp8_swz(dy_s, dx1, dw_swz, dsc, n_rows, k_cols, s).unwrap();
+            let yf = download_f32(&b, dy_f, n_rows, s);
+            let ys = download_f32(&b, dy_s, n_rows, s);
+            let err1 = max_abs_diff(&yf, &ys);
+            assert!(err1 <= 1e-4, "gemv_fp8 {n_rows}x{k_cols} err={err1}");
+
+            // Multi-row decode (m=2 scalar, m=6 WMMA) & prefill WMMA (m=24, 48, 128)
+            for &(m, is_decode, bit_exact) in &[
+                (2usize, true, false),
+                (6usize, true, true),
+                (6usize, false, true),
+                (24usize, false, true),
+                (48usize, false, true),
+                (128usize, false, true),
+            ] {
+                let xm = gen_f32_vec(m * k_cols, 100 + m as u64);
+                let dxm = upload_f32(&b, &xm, s);
+                let dym_f = b.alloc_device(m * n_rows * 4).unwrap();
+                let dym_s = b.alloc_device(m * n_rows * 4).unwrap();
+                if is_decode {
+                    b.gemm_fp8_rows_decode(dym_f, dxm, dw_flat, dsc, m, n_rows, k_cols, s).unwrap();
+                    b.gemm_fp8_rows_decode_swz(dym_s, dxm, dw_swz, dsc, m, n_rows, k_cols, s).unwrap();
+                } else {
+                    b.gemm_fp8_rows(dym_f, dxm, dw_flat, dsc, m, n_rows, k_cols, s).unwrap();
+                    b.gemm_fp8_rows_swz(dym_s, dxm, dw_swz, dsc, m, n_rows, k_cols, s).unwrap();
+                }
+                let ymf = download_f32(&b, dym_f, m * n_rows, s);
+                let yms = download_f32(&b, dym_s, m * n_rows, s);
+                let err = max_abs_diff(&ymf, &yms);
+                if bit_exact {
+                    assert_eq!(err, 0.0, "WMMA mismatch decode={is_decode} m={m} {n_rows}x{k_cols}: err={err}");
+                } else {
+                    assert!(err <= 1e-4, "scalar decode m={m} {n_rows}x{k_cols}: err={err}");
+                }
+                b.free_device(dxm).unwrap();
+                b.free_device(dym_f).unwrap();
+                b.free_device(dym_s).unwrap();
+            }
+
+            b.free_device(dw_flat).unwrap();
+            b.free_device(dw_swz).unwrap();
+            b.free_device(dsc).unwrap();
+            b.free_device(dx1).unwrap();
+            b.free_device(dy_f).unwrap();
+            b.free_device(dy_s).unwrap();
+        }
+
+        // 1b. Padded swizzled matrix (256x256) invoked with partial n_rows=250 (non-multiple of 16)
+        {
+            let pad_rows = 256usize;
+            let n_rows = 250usize;
+            let k_cols = 256usize;
+            let (w_flat, sc) = gen_fp8_matrix(pad_rows, k_cols, 20058);
+            let w_swz = swizzle_16x32(&w_flat, pad_rows, k_cols);
+            let dw_flat = upload_bytes(&b, &w_flat, s);
+            let dw_swz = upload_bytes(&b, &w_swz, s);
+            let dsc = upload_f32(&b, &sc, s);
+
+            let x1 = gen_f32_vec(k_cols, 77);
+            let dx1 = upload_f32(&b, &x1, s);
+            let dy_f = b.alloc_device(n_rows * 4).unwrap();
+            let dy_s = b.alloc_device(n_rows * 4).unwrap();
+            b.gemv_fp8(dy_f, dx1, dw_flat, dsc, n_rows, k_cols, s).unwrap();
+            b.gemv_fp8_swz(dy_s, dx1, dw_swz, dsc, n_rows, k_cols, s).unwrap();
+            assert!(max_abs_diff(&download_f32(&b, dy_f, n_rows, s), &download_f32(&b, dy_s, n_rows, s)) <= 1e-4, "partial gemv_fp8_swz");
+
+            for &(m, is_decode, bit_exact) in &[
+                (2usize, true, false),
+                (6usize, true, true),
+                (6usize, false, true),
+                (24usize, false, true),
+                (48usize, false, true),
+                (128usize, false, true),
+            ] {
+                let xm = gen_f32_vec(m * k_cols, 300 + m as u64);
+                let dxm = upload_f32(&b, &xm, s);
+                let dym_f = b.alloc_device(m * n_rows * 4).unwrap();
+                let dym_s = b.alloc_device(m * n_rows * 4).unwrap();
+                if is_decode {
+                    b.gemm_fp8_rows_decode(dym_f, dxm, dw_flat, dsc, m, n_rows, k_cols, s).unwrap();
+                    b.gemm_fp8_rows_decode_swz(dym_s, dxm, dw_swz, dsc, m, n_rows, k_cols, s).unwrap();
+                } else {
+                    b.gemm_fp8_rows(dym_f, dxm, dw_flat, dsc, m, n_rows, k_cols, s).unwrap();
+                    b.gemm_fp8_rows_swz(dym_s, dxm, dw_swz, dsc, m, n_rows, k_cols, s).unwrap();
+                }
+                let err = max_abs_diff(&download_f32(&b, dym_f, m * n_rows, s), &download_f32(&b, dym_s, m * n_rows, s));
+                if bit_exact {
+                    assert_eq!(err, 0.0, "partial WMMA decode={is_decode} m={m} err={err}");
+                } else {
+                    assert!(err <= 1e-4, "partial scalar decode m={m} err={err}");
+                }
+                b.free_device(dxm).unwrap();
+                b.free_device(dym_f).unwrap();
+                b.free_device(dym_s).unwrap();
+            }
+
+            b.free_device(dw_flat).unwrap();
+            b.free_device(dw_swz).unwrap();
+            b.free_device(dsc).unwrap();
+            b.free_device(dx1).unwrap();
+            b.free_device(dy_f).unwrap();
+            b.free_device(dy_s).unwrap();
+        }
+
+        // 2. Multi-segment + mixed (swz FP8 + flat F32) parity
+        let (w1f, s1) = gen_fp8_matrix(128, 256, 701);
+        let (w2f, s2) = gen_fp8_matrix(64, 128, 702);
+        let w1s = swizzle_16x32(&w1f, 128, 256);
+        let w2s = swizzle_16x32(&w2f, 64, 128);
+        let f32w = gen_f32_vec(32 * 256, 703);
+        let dw1f = upload_bytes(&b, &w1f, s);
+        let dw1s = upload_bytes(&b, &w1s, s);
+        let ds1 = upload_f32(&b, &s1, s);
+        let dw2f = upload_bytes(&b, &w2f, s);
+        let dw2s = upload_bytes(&b, &w2s, s);
+        let ds2 = upload_f32(&b, &s2, s);
+        let df32w = upload_f32(&b, &f32w, s);
+
+        let xm1 = gen_f32_vec(48 * 256, 801);
+        let xm2 = gen_f32_vec(48 * 128, 802);
+        let dxm1 = upload_f32(&b, &xm1, s);
+        let dxm2 = upload_f32(&b, &xm2, s);
+        let dy1f = b.alloc_device(48 * 128 * 4).unwrap();
+        let dy1s = b.alloc_device(48 * 128 * 4).unwrap();
+        let dy2f = b.alloc_device(48 * 64 * 4).unwrap();
+        let dy2s = b.alloc_device(48 * 64 * 4).unwrap();
+        let dy3f = b.alloc_device(48 * 32 * 4).unwrap();
+        let dy3s = b.alloc_device(48 * 32 * 4).unwrap();
+
+        let mk_segs = |w1: DeviceBuf, w2: DeviceBuf, is_swz: bool, y1: DeviceBuf, y2: DeviceBuf| {
+            vec![
+                GemvSegment { w: w1, row_scales: Some(ds1), x: dxm1, y: y1, n_rows: 128, k_cols: 256, is_bf16: false, is_swz },
+                GemvSegment { w: w2, row_scales: Some(ds2), x: dxm2, y: y2, n_rows: 64, k_cols: 128, is_bf16: false, is_swz },
+            ]
+        };
+        // T=1 multi
+        b.gemv_multi(&mk_segs(dw1f, dw2f, false, dy1f, dy2f), s).unwrap();
+        b.gemv_multi(&mk_segs(dw1s, dw2s, true, dy1s, dy2s), s).unwrap();
+        assert!(max_abs_diff(&download_f32(&b, dy1f, 128, s), &download_f32(&b, dy1s, 128, s)) <= 1e-4);
+        assert!(max_abs_diff(&download_f32(&b, dy2f, 64, s), &download_f32(&b, dy2s, 64, s)) <= 1e-4);
+
+        // Multi-row m=2 (scalar), m=6 (wmma), m=24 (m32), m=48 (m64)
+        for &(m, bit_exact) in &[(2usize, false), (6usize, true), (24usize, true), (48usize, true)] {
+            b.gemv_multi_rows(&mk_segs(dw1f, dw2f, false, dy1f, dy2f), m, s).unwrap();
+            b.gemv_multi_rows(&mk_segs(dw1s, dw2s, true, dy1s, dy2s), m, s).unwrap();
+            let e1 = max_abs_diff(&download_f32(&b, dy1f, m * 128, s), &download_f32(&b, dy1s, m * 128, s));
+            let e2 = max_abs_diff(&download_f32(&b, dy2f, m * 64, s), &download_f32(&b, dy2s, m * 64, s));
+            if bit_exact {
+                assert_eq!(e1, 0.0, "multi_wmma m={m} seg0 err={e1}");
+                assert_eq!(e2, 0.0, "multi_wmma m={m} seg1 err={e2}");
+            } else {
+                assert!(e1 <= 1e-4 && e2 <= 1e-4, "multi_rows m={m} err=({e1}, {e2})");
+            }
+        }
+
+        // Mixed swz FP8 + flat F32 segment at m=1 & m=3
+        let mk_mixed = |w1: DeviceBuf, is_swz: bool, y1: DeviceBuf, y3: DeviceBuf| {
+            vec![
+                GemvSegment { w: w1, row_scales: Some(ds1), x: dxm1, y: y1, n_rows: 128, k_cols: 256, is_bf16: false, is_swz },
+                GemvSegment { w: df32w, row_scales: None, x: dxm1, y: y3, n_rows: 32, k_cols: 256, is_bf16: false, is_swz: false },
+            ]
+        };
+        b.gemv_multi(&mk_mixed(dw1f, false, dy1f, dy3f), s).unwrap();
+        b.gemv_multi(&mk_mixed(dw1s, true, dy1s, dy3s), s).unwrap();
+        assert!(max_abs_diff(&download_f32(&b, dy1f, 128, s), &download_f32(&b, dy1s, 128, s)) <= 1e-4);
+        assert!(max_abs_diff(&download_f32(&b, dy3f, 32, s), &download_f32(&b, dy3s, 32, s)) <= 1e-4);
+
+        b.gemv_multi_rows(&mk_mixed(dw1f, false, dy1f, dy3f), 3, s).unwrap();
+        b.gemv_multi_rows(&mk_mixed(dw1s, true, dy1s, dy3s), 3, s).unwrap();
+        assert!(max_abs_diff(&download_f32(&b, dy1f, 3 * 128, s), &download_f32(&b, dy1s, 3 * 128, s)) <= 1e-4);
+        assert_eq!(max_abs_diff(&download_f32(&b, dy3f, 3 * 32, s), &download_f32(&b, dy3s, 3 * 32, s)), 0.0);
+
+        // 3. Quick synthetic throughput comparison on Inkling-2-Mini shapes
+        // wo: [2304, 3072], qkvr+gate (represented by [8576, 2304])
+        for &(label, n_rows, k_cols) in &[("wo[2304x3072]", 2304usize, 3072usize), ("qkvr_gate[8576x2304]", 8576usize, 2304usize)] {
+            let (wf, sc) = gen_fp8_matrix(n_rows, k_cols, 999);
+            let ws = swizzle_16x32(&wf, n_rows, k_cols);
+            let dwf = upload_bytes(&b, &wf, s);
+            let dws = upload_bytes(&b, &ws, s);
+            let dsc = upload_f32(&b, &sc, s);
+            let dx = upload_f32(&b, &gen_f32_vec(512 * k_cols, 998), s);
+            let dy = b.alloc_device(512 * n_rows * 4).unwrap();
+            let seg_f = [GemvSegment { w: dwf, row_scales: Some(dsc), x: dx, y: dy, n_rows, k_cols, is_bf16: false, is_swz: false }];
+            let seg_s = [GemvSegment { w: dws, row_scales: Some(dsc), x: dx, y: dy, n_rows, k_cols, is_bf16: false, is_swz: true }];
+            let bytes = (n_rows * k_cols) as f64;
+            let iters = 32usize;
+
+            // M=1
+            for _ in 0..4 { b.gemv_multi(&seg_f, s).unwrap(); b.gemv_multi(&seg_s, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let t0 = Instant::now();
+            for _ in 0..iters { b.gemv_multi(&seg_f, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_f1 = t0.elapsed().as_secs_f64() / iters as f64;
+            let t1 = Instant::now();
+            for _ in 0..iters { b.gemv_multi(&seg_s, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_s1 = t1.elapsed().as_secs_f64() / iters as f64;
+
+            // M=6 (multi_wmma & small)
+            b.sync_stream(s).unwrap();
+            let t2 = Instant::now();
+            for _ in 0..iters { b.gemv_multi_rows(&seg_f, 6, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_fm6 = t2.elapsed().as_secs_f64() / iters as f64;
+            let t3 = Instant::now();
+            for _ in 0..iters { b.gemv_multi_rows(&seg_s, 6, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_sm6 = t3.elapsed().as_secs_f64() / iters as f64;
+
+            let t4 = Instant::now();
+            for _ in 0..iters { b.gemm_fp8_rows_decode(dy, dx, dwf, dsc, 6, n_rows, k_cols, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_fd6 = t4.elapsed().as_secs_f64() / iters as f64;
+            let t5 = Instant::now();
+            for _ in 0..iters { b.gemm_fp8_rows_decode_swz(dy, dx, dws, dsc, 6, n_rows, k_cols, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_sd6 = t5.elapsed().as_secs_f64() / iters as f64;
+
+            // M=512 (prefill)
+            let it_pf = 8usize;
+            for _ in 0..2 { b.gemm_fp8_rows(dy, dx, dwf, dsc, 512, n_rows, k_cols, s).unwrap(); b.gemm_fp8_rows_swz(dy, dx, dws, dsc, 512, n_rows, k_cols, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let t6 = Instant::now();
+            for _ in 0..it_pf { b.gemm_fp8_rows(dy, dx, dwf, dsc, 512, n_rows, k_cols, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_fpf = t6.elapsed().as_secs_f64() / it_pf as f64;
+            let t7 = Instant::now();
+            for _ in 0..it_pf { b.gemm_fp8_rows_swz(dy, dx, dws, dsc, 512, n_rows, k_cols, s).unwrap(); }
+            b.sync_stream(s).unwrap();
+            let dt_spf = t7.elapsed().as_secs_f64() / it_pf as f64;
+
+            println!(
+                "[fp8_swz bench] {label}: M=1 flat {:.1} us ({:.1} GB/s) -> swz {:.1} us ({:.1} GB/s) | \
+                 M=6 multi flat {:.1} us ({:.1} GB/s) -> swz {:.1} us ({:.1} GB/s) | \
+                 M=6 small flat {:.1} us ({:.1} GB/s) -> swz {:.1} us ({:.1} GB/s) | \
+                 M=512 flat {:.2} ms -> swz {:.2} ms",
+                dt_f1 * 1e6, bytes / dt_f1 / 1e9, dt_s1 * 1e6, bytes / dt_s1 / 1e9,
+                dt_fm6 * 1e6, bytes / dt_fm6 / 1e9, dt_sm6 * 1e6, bytes / dt_sm6 / 1e9,
+                dt_fd6 * 1e6, bytes / dt_fd6 / 1e9, dt_sd6 * 1e6, bytes / dt_sd6 / 1e9,
+                dt_fpf * 1e3, dt_spf * 1e3,
+            );
+
+            b.free_device(dwf).unwrap();
+            b.free_device(dws).unwrap();
+            b.free_device(dsc).unwrap();
+            b.free_device(dx).unwrap();
+            b.free_device(dy).unwrap();
+        }
+
+        b.free_device(dw1f).unwrap();
+        b.free_device(dw1s).unwrap();
+        b.free_device(ds1).unwrap();
+        b.free_device(dw2f).unwrap();
+        b.free_device(dw2s).unwrap();
+        b.free_device(ds2).unwrap();
+        b.free_device(df32w).unwrap();
+        b.free_device(dxm1).unwrap();
+        b.free_device(dxm2).unwrap();
+        b.free_device(dy1f).unwrap();
+        b.free_device(dy1s).unwrap();
+        b.free_device(dy2f).unwrap();
+        b.free_device(dy2s).unwrap();
+        b.free_device(dy3f).unwrap();
+        b.free_device(dy3s).unwrap();
+        b.destroy_stream(s).unwrap();
+    }
 }

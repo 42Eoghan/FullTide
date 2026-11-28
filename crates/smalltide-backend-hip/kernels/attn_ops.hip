@@ -402,6 +402,7 @@ extern "C" __global__ void smalltide_flash_decode_fp8_reduce(
     const float* __restrict__ partial_m,  // [n_q_heads, num_splits]
     const float* __restrict__ partial_l,  // [n_q_heads, num_splits]
     const float* __restrict__ sink_logit, // [n_q_heads] (nullable)
+    const float* __restrict__ gate,       // [n_q_heads, 128] (nullable; fused sigmoid gate)
     uint32_t n_q_heads,
     uint32_t num_splits
 ) {
@@ -437,5 +438,12 @@ extern "C" __global__ void smalltide_flash_decode_fp8_reduce(
     acc.y *= inv_l;
     acc.z *= inv_l;
     acc.w *= inv_l;
+    if (gate != nullptr) {
+        float4 g4 = reinterpret_cast<const float4*>(gate + qh * 128u)[lane];
+        acc.x *= 1.0f / (1.0f + expf(-g4.x));
+        acc.y *= 1.0f / (1.0f + expf(-g4.y));
+        acc.z *= 1.0f / (1.0f + expf(-g4.z));
+        acc.w *= 1.0f / (1.0f + expf(-g4.w));
+    }
     reinterpret_cast<float4*>(out + qh * 128u)[lane] = acc;
 }

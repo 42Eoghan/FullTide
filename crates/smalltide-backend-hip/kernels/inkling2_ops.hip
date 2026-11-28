@@ -566,3 +566,5 @@ extern "C" __global__ void smalltide_rescue_wait_and_patch(
         __scoped_atomic_store_n(probe + 0, (ticket << 12) | ((layer_id & 0xFFu) << 4) | 5u, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
 }
+
+#include "gguf_moe_prefill_wmma.hip"

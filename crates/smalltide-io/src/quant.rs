@@ -119,6 +119,185 @@ pub fn quantize_bf16_bytes_to_fp8_rows(
     (fp8, scales)
 }
 
+/// Quantizes a row-major `[n_rows, k_cols]` F32 matrix into `(fp8_weights, row_scales)`
+/// using parallel threads when `n_rows >= 256`.
+pub fn quantize_f32_rows_to_fp8(src: &[f32], n_rows: usize, k_cols: usize) -> (Vec<u8>, Vec<f32>) {
+    assert_eq!(src.len(), n_rows * k_cols);
+    let mut fp8 = vec![0u8; n_rows * k_cols];
+    let mut scales = vec![0.0f32; n_rows];
+
+    let quant_chunk = |row_start: usize, fp8_slice: &mut [u8], scale_slice: &mut [f32]| {
+        for (local_r, out_row) in fp8_slice.chunks_exact_mut(k_cols).enumerate() {
+            let r = row_start + local_r;
+            let row = &src[r * k_cols..(r + 1) * k_cols];
+            let mut max_abs = 0.0f32;
+            for &v in row {
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+            let scale = if max_abs > 0.0 {
+                max_abs / FP8_E4M3FN_MAX
+            } else {
+                1.0
+            };
+            let inv_scale = 1.0 / scale;
+            scale_slice[local_r] = scale;
+            for (dst, &v) in out_row.iter_mut().zip(row.iter()) {
+                *dst = f32_to_fp8_e4m3fn(v * inv_scale);
+            }
+        }
+    };
+
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    if n_rows < 256 || nthreads <= 1 {
+        quant_chunk(0, &mut fp8, &mut scales);
+        return (fp8, scales);
+    }
+
+    let rows_per_thread = n_rows.div_ceil(nthreads);
+    std::thread::scope(|s| {
+        let mut fp8_rest = fp8.as_mut_slice();
+        let mut scale_rest = scales.as_mut_slice();
+        let mut r0 = 0usize;
+        while !scale_rest.is_empty() {
+            let take = rows_per_thread.min(scale_rest.len());
+            let (fp8_chunk, fp8_next) = fp8_rest.split_at_mut(take * k_cols);
+            let (sc_chunk, sc_next) = scale_rest.split_at_mut(take);
+            s.spawn(move || quant_chunk(r0, fp8_chunk, sc_chunk));
+            fp8_rest = fp8_next;
+            scale_rest = sc_next;
+            r0 += take;
+        }
+    });
+
+    (fp8, scales)
+}
+
+/// Converts a slice of `f32` values into little-endian BF16 bytes (parallelized for large slices).
+pub fn f32_slice_to_bf16_bytes(src: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; src.len() * 2];
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    if src.len() < (1 << 18) || nthreads <= 1 {
+        for (dst, &v) in out.chunks_exact_mut(2).zip(src.iter()) {
+            let b = f32_to_bf16(v).to_le_bytes();
+            dst[0] = b[0];
+            dst[1] = b[1];
+        }
+        return out;
+    }
+
+    let elems_per_thread = src.len().div_ceil(nthreads);
+    std::thread::scope(|s| {
+        let mut out_rest = out.as_mut_slice();
+        let mut off = 0usize;
+        while off < src.len() {
+            let take = elems_per_thread.min(src.len() - off);
+            let src_chunk = &src[off..off + take];
+            let (dst_chunk, dst_next) = out_rest.split_at_mut(take * 2);
+            s.spawn(move || {
+                for (dst, &v) in dst_chunk.chunks_exact_mut(2).zip(src_chunk.iter()) {
+                    let b = f32_to_bf16(v).to_le_bytes();
+                    dst[0] = b[0];
+                    dst[1] = b[1];
+                }
+            });
+            out_rest = dst_next;
+            off += take;
+        }
+    });
+
+    out
+}
+
+/// Repacks row-major FP8 `[n_rows, k_cols]` (`n_rows % 16 == 0`, `k_cols % 32 == 0`) into
+/// `FP8_SWZ16x32` order for RDNA 4 Wave32 coalesced loads and WMMA:
+///   for nt in 0..n_rows/16, kt in 0..k_cols/32, l in 0..32:
+///     W_swz[(nt * k_tiles + kt) * 512 + l * 16 .. +16] = W[nt*16 + (l&15), kt*32 + (l>>4)*16 .. +16].
+pub fn swizzle_fp8_16x32(src: &[u8], n_rows: usize, k_cols: usize) -> Vec<u8> {
+    assert_eq!(n_rows % 16, 0, "swizzle_fp8_16x32: n_rows ({n_rows}) must be multiple of 16");
+    assert_eq!(k_cols % 32, 0, "swizzle_fp8_16x32: k_cols ({k_cols}) must be multiple of 32");
+    assert_eq!(src.len(), n_rows * k_cols);
+
+    let n_tiles = n_rows / 16;
+    let k_tiles = k_cols / 32;
+    let tile_bytes = k_tiles * 512;
+    let mut dst = vec![0u8; src.len()];
+
+    let pack_chunk = |nt_start: usize, dst_slice: &mut [u8]| {
+        for (local_nt, out_nt) in dst_slice.chunks_exact_mut(tile_bytes).enumerate() {
+            let r_base = (nt_start + local_nt) * 16;
+            for (kt, out_kt) in out_nt.chunks_exact_mut(512).enumerate() {
+                let c_base = kt * 32;
+                for l in 0..32 {
+                    let row = r_base + (l & 15);
+                    let col0 = c_base + ((l >> 4) << 4);
+                    let s_off = row * k_cols + col0;
+                    let d_off = l * 16;
+                    out_kt[d_off..d_off + 16].copy_from_slice(&src[s_off..s_off + 16]);
+                }
+            }
+        }
+    };
+
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16);
+    if n_tiles < 16 || src.len() < (1 << 20) || nthreads <= 1 {
+        pack_chunk(0, &mut dst);
+        return dst;
+    }
+
+    let tiles_per_thread = n_tiles.div_ceil(nthreads);
+    std::thread::scope(|s| {
+        let mut rest = dst.as_mut_slice();
+        let mut nt0 = 0usize;
+        while nt0 < n_tiles {
+            let take = tiles_per_thread.min(n_tiles - nt0);
+            let (chunk, next) = rest.split_at_mut(take * tile_bytes);
+            s.spawn(move || pack_chunk(nt0, chunk));
+            rest = next;
+            nt0 += take;
+        }
+    });
+
+    dst
+}
+
+/// Inverse of `swizzle_fp8_16x32` (for tests and roundtrip verification).
+pub fn unswizzle_fp8_16x32(src: &[u8], n_rows: usize, k_cols: usize) -> Vec<u8> {
+    assert_eq!(n_rows % 16, 0);
+    assert_eq!(k_cols % 32, 0);
+    assert_eq!(src.len(), n_rows * k_cols);
+
+    let n_tiles = n_rows / 16;
+    let k_tiles = k_cols / 32;
+    let mut dst = vec![0u8; src.len()];
+    for nt in 0..n_tiles {
+        let r_base = nt * 16;
+        for kt in 0..k_tiles {
+            let c_base = kt * 32;
+            let t_off = (nt * k_tiles + kt) * 512;
+            for l in 0..32 {
+                let row = r_base + (l & 15);
+                let col0 = c_base + ((l >> 4) << 4);
+                let d_off = row * k_cols + col0;
+                let s_off = t_off + l * 16;
+                dst[d_off..d_off + 16].copy_from_slice(&src[s_off..s_off + 16]);
+            }
+        }
+    }
+    dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +336,34 @@ mod tests {
                 let tol = (orig.abs() * 0.075).max(scales[r] * 0.01);
                 assert!((orig - rec).abs() <= tol, "r={r} c={c} orig={orig} rec={rec}");
             }
+        }
+    }
+
+    #[test]
+    fn test_swizzle_fp8_16x32_roundtrip_and_coords() {
+        for &(n_rows, k_cols) in &[(16usize, 32usize), (32usize, 96usize), (64usize, 2304usize)] {
+            let src: Vec<u8> = (0..(n_rows * k_cols))
+                .map(|i| ((i * 131 + i / 37 + 7) & 0xFF) as u8)
+                .collect();
+            let swz = swizzle_fp8_16x32(&src, n_rows, k_cols);
+            assert_eq!(swz.len(), src.len());
+
+            // Verify exact Wave32 coordinate bijection on sample tiles
+            let k_tiles = k_cols / 32;
+            for nt in [0usize, n_rows / 16 - 1] {
+                for kt in [0usize, k_tiles - 1] {
+                    for l in 0..32 {
+                        let row = nt * 16 + (l & 15);
+                        let col0 = kt * 32 + ((l >> 4) << 4);
+                        let swz_off = (nt * k_tiles + kt) * 512 + l * 16;
+                        let flat_off = row * k_cols + col0;
+                        assert_eq!(&swz[swz_off..swz_off + 16], &src[flat_off..flat_off + 16]);
+                    }
+                }
+            }
+
+            let rt = unswizzle_fp8_16x32(&swz, n_rows, k_cols);
+            assert_eq!(rt, src);
         }
     }
 }

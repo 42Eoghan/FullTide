@@ -300,6 +300,44 @@ pub struct CoreKernels {
     pub dflash2_conv_finish_add_rmsnorm: HipFunction,
     pub topk16_rows_part: HipFunction,
     pub topk16_rows_reduce: HipFunction,
+    pub gguf_moe_w13_decode_iq1s: HipFunction,
+    pub gguf_moe_w13_decode_iq2xxs: HipFunction,
+    pub gguf_moe_w13_decode_iq2xs: HipFunction,
+    pub gguf_moe_w13_decode_iq2s: HipFunction,
+    pub gguf_moe_w13_decode_iq3xxs: HipFunction,
+    pub gguf_moe_w13_decode_iq3s: HipFunction,
+    pub gguf_moe_w2_decode_mxfp4: HipFunction,
+    pub gguf_moe_w2_decode_nvfp4: HipFunction,
+    pub gguf_moe_w2_decode_q20: HipFunction,
+    pub gguf_moe_w2_decode_iq4nl: HipFunction,
+    pub gguf_moe_post_decode: HipFunction,
+    pub gguf_moe_w13_grouped: HipFunction,
+    pub gguf_moe_w2_grouped: HipFunction,
+    pub gemv_q4_k_f32: HipFunction,
+    pub gemv_q4_k_rows_f32: HipFunction,
+    pub gguf_moe_group_rows_m64: HipFunction,
+    pub gguf_moe_w13_wmma_m64_iq1s: HipFunction,
+    pub gguf_moe_w13_wmma_m64_iq2xxs: HipFunction,
+    pub gguf_moe_w13_wmma_m64_iq2xs: HipFunction,
+    pub gguf_moe_w13_wmma_m64_iq2s: HipFunction,
+    pub gguf_moe_w13_wmma_m64_iq3xxs: HipFunction,
+    pub gguf_moe_w13_wmma_m64_iq3s: HipFunction,
+    pub gguf_moe_w2_wmma_m64_mxfp4: HipFunction,
+    pub gguf_moe_w2_wmma_m64_nvfp4: HipFunction,
+    pub gguf_moe_w2_wmma_m64_q20: HipFunction,
+    pub gguf_moe_w2_wmma_m64_iq4nl: HipFunction,
+    pub gemv_fp8_swz: HipFunction,
+    pub gemv_multi_swz: HipFunction,
+    pub gemv_multi_rows_swz: HipFunction,
+    pub gemv_multi_wmma_swz: HipFunction,
+    pub gemv_multi_wmma_m32_swz: HipFunction,
+    pub gemv_multi_wmma_m64_swz: HipFunction,
+    pub gemm_fp8_rows_wmma_small_swz: HipFunction,
+    pub gemm_fp8_rows_wmma_swz: HipFunction,
+    pub gemm_fp8_rows_wmma_x16_swz: HipFunction,
+    pub gemm_fp8_rows_wmma_x16_m32_swz: HipFunction,
+    pub gemm_fp8_rows_wmma_x16_m64_swz: HipFunction,
+    pub gemv_fp8_rows_swz: HipFunction,
 }
 
 pub struct HipRuntime {
@@ -395,13 +433,79 @@ mod arch_tests {
 impl HipRuntime {
     pub fn load() -> Result<Self> {
         #[cfg(windows)]
-        let candidates: &[&str] = &["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
+        let candidates: Vec<String> = {
+            let mut out = Vec::new();
+            for var in ["SMALLTIDE_HIP_DLL", "INKLING_HIP_DLL"] {
+                if let Ok(val) = std::env::var(var) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+            let dll_names = ["amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"];
+            let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    dirs.push(dir.to_path_buf());
+                }
+            }
+            for var in ["HIP_PATH", "ROCM_PATH", "ROCM_HOME"] {
+                if let Ok(val) = std::env::var(var) {
+                    let base = std::path::PathBuf::from(val);
+                    dirs.push(base.join("bin"));
+                }
+            }
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                let rocm_root = std::path::Path::new(&pf).join("AMD").join("ROCm");
+                if let Ok(entries) = std::fs::read_dir(rocm_root) {
+                    let mut vers: Vec<std::path::PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path().join("bin"))
+                        .filter(|d| d.is_dir())
+                        .collect();
+                    vers.sort_by(|a, b| b.cmp(a));
+                    dirs.extend(vers);
+                }
+            }
+            for name in dll_names {
+                for d in &dirs {
+                    let full = d.join(name);
+                    if full.is_file() {
+                        let path_str = full.to_string_lossy().into_owned();
+                        if !out.contains(&path_str) {
+                            out.push(path_str);
+                        }
+                    }
+                }
+            }
+            for name in dll_names {
+                out.push(name.to_string());
+            }
+            out
+        };
         #[cfg(not(windows))]
-        let candidates: &[&str] = crate::linux::HIP_RUNTIME_CANDIDATES;
+        let candidates: Vec<String> = crate::linux::HIP_RUNTIME_CANDIDATES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         let mut last_err = String::new();
-        for &name in candidates {
+        for name in &candidates {
             match unsafe { Library::new(name) } {
-                Ok(lib) => return Self::from_library(lib, name.to_string()),
+                Ok(lib) => {
+                    #[cfg(windows)]
+                    {
+                        let lower = name.to_ascii_lowercase();
+                        let is_bare = !name.contains('\\') && !name.contains('/');
+                        if is_bare || lower.contains("system32") {
+                            eprintln!(
+                                "[HIP][WARN] Loaded System32/default {} (Adrenalin display driver copy: pinned host RAM may cap at ~9.3 GiB and wait loops can spin; place ROCm/TheRock amdhip64_7.dll beside exe or set ROCM_PATH/SMALLTIDE_HIP_DLL)",
+                                name
+                            );
+                        }
+                    }
+                    return Self::from_library(lib, name.clone());
+                }
                 Err(e) => last_err = format!("{name}: {e}"),
             }
         }
@@ -703,6 +807,44 @@ impl HipRuntime {
             dflash2_conv_finish_add_rmsnorm: get_fn("smalltide_dflash2_conv_finish_add_rmsnorm")?,
             topk16_rows_part: get_fn("smalltide_topk16_rows_part")?,
             topk16_rows_reduce: get_fn("smalltide_topk16_rows_reduce")?,
+            gguf_moe_w13_decode_iq1s: get_fn("smalltide_gguf_moe_w13_decode_iq1s")?,
+            gguf_moe_w13_decode_iq2xxs: get_fn("smalltide_gguf_moe_w13_decode_iq2xxs")?,
+            gguf_moe_w13_decode_iq2xs: get_fn("smalltide_gguf_moe_w13_decode_iq2xs")?,
+            gguf_moe_w13_decode_iq2s: get_fn("smalltide_gguf_moe_w13_decode_iq2s")?,
+            gguf_moe_w13_decode_iq3xxs: get_fn("smalltide_gguf_moe_w13_decode_iq3xxs")?,
+            gguf_moe_w13_decode_iq3s: get_fn("smalltide_gguf_moe_w13_decode_iq3s")?,
+            gguf_moe_w2_decode_mxfp4: get_fn("smalltide_gguf_moe_w2_decode_mxfp4")?,
+            gguf_moe_w2_decode_nvfp4: get_fn("smalltide_gguf_moe_w2_decode_nvfp4")?,
+            gguf_moe_w2_decode_q20: get_fn("smalltide_gguf_moe_w2_decode_q20")?,
+            gguf_moe_w2_decode_iq4nl: get_fn("smalltide_gguf_moe_w2_decode_iq4nl")?,
+            gguf_moe_post_decode: get_fn("smalltide_gguf_moe_post_decode")?,
+            gguf_moe_w13_grouped: get_fn("smalltide_gguf_moe_w13_grouped")?,
+            gguf_moe_w2_grouped: get_fn("smalltide_gguf_moe_w2_grouped")?,
+            gemv_q4_k_f32: get_fn("smalltide_gemv_q4_k_f32")?,
+            gemv_q4_k_rows_f32: get_fn("smalltide_gemv_q4_k_rows_f32")?,
+            gguf_moe_group_rows_m64: get_fn("smalltide_gguf_moe_group_rows_m64")?,
+            gguf_moe_w13_wmma_m64_iq1s: get_fn("smalltide_gguf_moe_w13_wmma_m64_iq1s")?,
+            gguf_moe_w13_wmma_m64_iq2xxs: get_fn("smalltide_gguf_moe_w13_wmma_m64_iq2xxs")?,
+            gguf_moe_w13_wmma_m64_iq2xs: get_fn("smalltide_gguf_moe_w13_wmma_m64_iq2xs")?,
+            gguf_moe_w13_wmma_m64_iq2s: get_fn("smalltide_gguf_moe_w13_wmma_m64_iq2s")?,
+            gguf_moe_w13_wmma_m64_iq3xxs: get_fn("smalltide_gguf_moe_w13_wmma_m64_iq3xxs")?,
+            gguf_moe_w13_wmma_m64_iq3s: get_fn("smalltide_gguf_moe_w13_wmma_m64_iq3s")?,
+            gguf_moe_w2_wmma_m64_mxfp4: get_fn("smalltide_gguf_moe_w2_wmma_m64_mxfp4")?,
+            gguf_moe_w2_wmma_m64_nvfp4: get_fn("smalltide_gguf_moe_w2_wmma_m64_nvfp4")?,
+            gguf_moe_w2_wmma_m64_q20: get_fn("smalltide_gguf_moe_w2_wmma_m64_q20")?,
+            gguf_moe_w2_wmma_m64_iq4nl: get_fn("smalltide_gguf_moe_w2_wmma_m64_iq4nl")?,
+            gemv_fp8_swz: get_fn("smalltide_gemv_fp8_swz")?,
+            gemv_multi_swz: get_fn("smalltide_gemv_multi_swz")?,
+            gemv_multi_rows_swz: get_fn("smalltide_gemv_multi_rows_swz")?,
+            gemv_multi_wmma_swz: get_fn("smalltide_gemv_multi_wmma_swz")?,
+            gemv_multi_wmma_m32_swz: get_fn("smalltide_gemv_multi_wmma_m32_swz")?,
+            gemv_multi_wmma_m64_swz: get_fn("smalltide_gemv_multi_wmma_m64_swz")?,
+            gemm_fp8_rows_wmma_small_swz: get_fn("smalltide_gemm_fp8_rows_wmma_small_swz")?,
+            gemm_fp8_rows_wmma_swz: get_fn("smalltide_gemm_fp8_rows_wmma_swz")?,
+            gemm_fp8_rows_wmma_x16_swz: get_fn("smalltide_gemm_fp8_rows_wmma_x16_swz")?,
+            gemm_fp8_rows_wmma_x16_m32_swz: get_fn("smalltide_gemm_fp8_rows_wmma_x16_m32_swz")?,
+            gemm_fp8_rows_wmma_x16_m64_swz: get_fn("smalltide_gemm_fp8_rows_wmma_x16_m64_swz")?,
+            gemv_fp8_rows_swz: get_fn("smalltide_gemv_fp8_rows_swz")?,
         })
     }
 
@@ -1642,12 +1784,14 @@ impl HipRuntime {
                 &mut null_page_table as *mut _ as *mut c_void,
                 &mut vq4_arg as *mut _ as *mut c_void,
             ];
-            let mut p2: [*mut c_void; 7] = [
+            let mut null_gate: *mut c_void = ptr::null_mut();
+            let mut p2: [*mut c_void; 8] = [
                 &mut d_out as *mut _ as *mut c_void,
                 &mut d_po as *mut _ as *mut c_void,
                 &mut d_pm as *mut _ as *mut c_void,
                 &mut d_pl as *mut _ as *mut c_void,
                 &mut null_sink as *mut _ as *mut c_void,
+                &mut null_gate as *mut _ as *mut c_void,
                 &mut nq_arg as *mut _ as *mut c_void,
                 &mut splits_arg as *mut _ as *mut c_void,
             ];
