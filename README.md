@@ -43,6 +43,8 @@ In practice on an RX 9060 XT:
 
 ## Which model should I download?
 
+[![ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF](docs/gsq-rco-banner.webp)](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)
+
 | Goal | Model file | Size | Source |
 | --- | --- | ---: | --- |
 | **Best quality (recommended)** | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` (~99% fidelity, `128K k8v4`) | 11.4 GB | [`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) |
