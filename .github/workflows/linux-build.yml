@@ -70,10 +70,11 @@ jobs:
         run: scripts/package-release.sh --no-probe --arch "$SMALLTIDE_HIP_ARCH"
 
       - name: Check GPU kernels
-        # The kernels are embedded in smalltide-cli (include_bytes!), so check the packaged binary:
+        # The kernels are embedded in fulltide / smalltide-cli (include_bytes!), so check the packaged binary:
         # without hipcc the build still succeeds but embeds empty placeholders.
         run: |
-          bin=$(ls dist/*/smalltide-cli)
+          bin=$(ls dist/*/fulltide dist/*/smalltide-cli 2>/dev/null | head -n 1)
+          test -n "$bin"
           status=0
           for arch in $(echo "$SMALLTIDE_HIP_ARCH" | tr ',' ' '); do
             # Code object size, for information (Cargo's build-directory layout varies by version).

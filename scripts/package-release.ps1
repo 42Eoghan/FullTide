@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds a self-contained Windows GitHub Release zip for SmallTide (no Rust or ROCm SDK needed by end users).
+    Builds a self-contained Windows GitHub Release zip for FullTide (no Rust or ROCm SDK needed by end users).
 
 .EXAMPLE
     .\scripts\package-release.ps1
@@ -10,7 +10,7 @@
 param(
     [switch]$SkipBuild,
     [switch]$NoProbe,
-    # Kernel builds to embed, comma-separated; the first one names the package.
+    # Kernel builds to embed, comma-separated (default: dual-arch RDNA 4 gfx1201 + gfx1200).
     [string]$Arch = "gfx1201,gfx1200",
     [string]$TargetDir = ""
 )
@@ -36,12 +36,12 @@ try {
         $env:SMALLTIDE_HIP_ARCH = $Arch
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release failed (exit $LASTEXITCODE). If smalltide-cli.exe is currently running, stop the server first, pass -TargetDir target\pkg-build, or pass -SkipBuild."
+            throw "cargo build --release failed (exit $LASTEXITCODE). If fulltide.exe is currently running, stop the server first, pass -TargetDir target\pkg-build, or pass -SkipBuild."
         }
     }
 
     $baseTarget = if ([string]::IsNullOrWhiteSpace($TargetDir)) { Join-Path $repoRoot "target" } elseif ([System.IO.Path]::IsPathRooted($TargetDir)) { $TargetDir } else { Join-Path $repoRoot $TargetDir }
-    $exePath = Join-Path $baseTarget "release\smalltide-cli.exe"
+    $exePath = Join-Path $baseTarget "release\fulltide.exe"
     if (-not (Test-Path $exePath)) {
         throw "Release binary not found at $exePath"
     }
@@ -50,7 +50,7 @@ try {
         Write-Host "[package] Verifying embedded .hsaco kernels via probe..."
         $probeOut = & $exePath probe 2>&1
         if ($LASTEXITCODE -ne 0) {
-            throw "smalltide-cli.exe probe failed:`n$($probeOut -join "`n")"
+            throw "fulltide.exe probe failed:`n$($probeOut -join "`n")"
         }
         $hsacoLine = $probeOut | Where-Object { $_ -match "Embedded HSACO\s*:\s*(\d+)\s*bytes" }
         if (-not $hsacoLine -or ([int]$Matches[1] -le 0)) {
@@ -59,8 +59,7 @@ try {
         Write-Host "[package] $hsacoLine"
     }
 
-    $pkgArch = ($Arch -split ",")[0].Trim()
-    $pkgName = "smalltide-v$version-windows-x64-$pkgArch"
+    $pkgName = "FullTide-v$version-windows-x64-rdna4"
     $distDir = Join-Path $repoRoot "dist"
     $stageDir = Join-Path $distDir $pkgName
     $zipPath = Join-Path $distDir "$pkgName.zip"
@@ -71,29 +70,33 @@ try {
     if (Test-Path $shaPath)  { Remove-Item -Force $shaPath }
 
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "profiles") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "bench") | Out-Null
 
-    # Core binary (self-contained, with the embedded .hsaco kernels of every architecture in $Arch)
-    Copy-Item $exePath (Join-Path $stageDir "smalltide-cli.exe")
+    # Core binary (self-contained, with embedded .hsaco kernels for every architecture in $Arch)
+    Copy-Item $exePath (Join-Path $stageDir "fulltide.exe")
 
     # Launcher, config template, docs & license
-    foreach ($f in @("smalltide.cmd", "smalltide.ps1", ".env.headless.example", ".env.monitor.example", "README.md", "LICENSE", "LIMITATIONS.md", "CREDITS.md", "VERSION")) {
+    foreach ($f in @("fulltide.cmd", ".env.example", "README.md", "LICENSE", "CREDITS.md", "LIMITATIONS.md", "VERSION")) {
         $src = Join-Path $repoRoot $f
         if (-not (Test-Path $src)) { throw "Missing required release file: $f" }
         Copy-Item $src (Join-Path $stageDir $f)
     }
 
-    # Resumable model downloader (zero external dependencies, uses Windows curl.exe)
-    Copy-Item (Join-Path $repoRoot "scripts\download_inkling2.ps1") (Join-Path $stageDir "scripts\download_inkling2.ps1")
+    # Optional resumable model downloader script
+    $dlScript = Join-Path $repoRoot "scripts\download_inkling2.ps1"
+    if (Test-Path $dlScript) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "scripts") | Out-Null
+        Copy-Item $dlScript (Join-Path $stageDir "scripts\download_inkling2.ps1")
+    }
 
     # Fresh-start aggregate routing priors (floats only, no user data)
     Copy-Item (Join-Path $repoRoot "profiles\inkling2-mini-priors.json") (Join-Path $stageDir "profiles\inkling2-mini-priors.json")
 
     # Benchmark harness
-    Copy-Item (Join-Path $repoRoot "bench\bench.py") (Join-Path $stageDir "bench\bench.py")
-    Copy-Item (Join-Path $repoRoot "bench\edit_source.py.txt") (Join-Path $stageDir "bench\edit_source.py.txt")
+    foreach ($bf in (Get-ChildItem (Join-Path $repoRoot "bench") -File)) {
+        Copy-Item $bf.FullName (Join-Path $stageDir ("bench\" + $bf.Name))
+    }
 
     Write-Host "[package] Creating $zipPath ..."
     Add-Type -AssemblyName System.IO.Compression.FileSystem

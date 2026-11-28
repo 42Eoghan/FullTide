@@ -53,6 +53,10 @@ fn find_hipcc() -> Option<PathBuf> {
 fn main() {
     println!("cargo:rerun-if-changed=kernels/core_ops.hip");
     println!("cargo:rerun-if-changed=kernels/moe_ops.hip");
+    println!("cargo:rerun-if-changed=kernels/gguf_moe_ops.hip");
+    println!("cargo:rerun-if-changed=kernels/gguf_moe_prefill_wmma.hip");
+    println!("cargo:rerun-if-changed=kernels/gguf_iq_tables.hip");
+    println!("cargo:rerun-if-changed=kernels/gguf_q4k_ops.hip");
     println!("cargo:rerun-if-changed=kernels/attn_ops.hip");
     println!("cargo:rerun-if-changed=kernels/inkling2_ops.hip");
     println!("cargo:rerun-if-changed=kernels/batched_ops.hip");
@@ -101,17 +105,32 @@ fn main() {
         return;
     };
 
+    let stlshim_dir = env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .and_then(|d| {
+            let local = d.join("../../tools/stlshim");
+            if local.exists() {
+                Some(local)
+            } else {
+                let parent = d.join("../../../tools/stlshim");
+                parent.exists().then_some(parent)
+            }
+        });
+
     for arch in &archs {
         let hsaco_out = out_dir.join(format!("smalltide_{arch}.hsaco"));
-        let status = Command::new(&hipcc)
-            .args([
-                "--genco",
-                &format!("--offload-arch={arch}"),
-                "-O3",
-                "-ffast-math",
-                "kernels/core_ops.hip",
-                "-o",
-            ])
+        let mut cmd = Command::new(&hipcc);
+        cmd.args([
+            "--genco",
+            &format!("--offload-arch={arch}"),
+            "-O3",
+            "-ffast-math",
+        ]);
+        if let Some(ref shim) = stlshim_dir {
+            cmd.arg("-isystem").arg(shim);
+        }
+        let status = cmd
+            .args(["kernels/core_ops.hip", "-o"])
             .arg(&hsaco_out)
             .status()
             .unwrap_or_else(|e| panic!("failed to execute {}: {e}", hipcc.display()));

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "fulltide"
+path = "src/main.rs"
+
 [dependencies]
 smalltide-core = { path = "../smalltide-core" }
 smalltide-io = { path = "../smalltide-io" }
