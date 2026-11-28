@@ -1,3 +1,5 @@
+![FullTide — Inkling 2 Mini on an RX 9060 XT, 100% in 16 GB VRAM](docs/splash.png)
+
 # FullTide
 
 FullTide runs Inkling-2-Mini completely inside 16 GB of VRAM on AMD RDNA 4 GPUs on Windows 11. It hits **96–119 tok/s** with lossless DFlash 2 speculative decoding, **57–66 tok/s** single-token (`T=1`), and up to **128K–144K context** with zero WDDM memory spill on an RX 9060 XT 16 GB.
