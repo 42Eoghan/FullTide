@@ -67,6 +67,10 @@ In practice on an RX 9060 XT:
 
 ## Quick start (Windows 11)
 
+**Direct Downloads (v0.1.0):**
+- **Full bundle (recommended)** — includes `fulltide.cmd`, `.env.example`, and docs: [`FullTide-v0.1.0-windows-x64-rdna4.zip`](https://github.com/42Eoghan/FullTide/releases/download/fulltide-v0.1.0/FullTide-v0.1.0-windows-x64-rdna4.zip)
+- **Standalone binary** — run `fulltide.exe serve --open`: [`fulltide.exe`](https://github.com/42Eoghan/FullTide/releases/download/fulltide-v0.1.0/fulltide.exe)
+
 No Rust toolchain or ROCm SDK is needed to run a release build.
 
 1. Download and extract `FullTide-v0.1.0-windows-x64-rdna4.zip`.
