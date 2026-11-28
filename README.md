@@ -1,105 +1,98 @@
 # FullTide
 
-**100%-VRAM GGUF MoE fork of SmallTide (GSQ-RCO IQ3_S & UD-Q2_K_XL, Wave32 IQ/Q + FP8_SWZ16x32 kernels) — ~100 tok/s & 128K–144K zero-spill context on a 16 GB RX 9060 XT.**
+FullTide runs Inkling-2-Mini completely inside 16 GB of VRAM on AMD RDNA 4 GPUs on Windows 11. It hits **96–119 tok/s** with lossless DFlash 2 speculative decoding, **57–66 tok/s** single-token (`T=1`), and up to **128K–144K context** with zero WDDM memory spill on an RX 9060 XT 16 GB.
 
-FullTide is an MIT-licensed fork of [`raspy135/SmallTide`](https://github.com/raspy135/SmallTide) (Ryan Kojima). While upstream SmallTide streams ~21 GB native BF16/NVFP4/MXFP8 safetensors weights with dynamic RAM/NVMe expert swaps, FullTide runs quantized GGUF checkpoints **100% resident in 16 GB GDDR6 VRAM** (`3,072 / 3,072` experts on-card, zero PCIe rescues, `0%` skipped routing weight) using standalone Rust + native RDNA 4 HIP kernels — with zero `llama.cpp`, `ggml`, `rocBLAS`, or Python runtime dependencies.
-
----
-
-## What FullTide Adds over Upstream SmallTide
-
-- **100% VRAM Expert Residency (`3,072 / 3,072`):** Every routed expert across all 24 physical (48 logical) layers fits inside 16 GB VRAM simultaneously — **0 PCIe rescues** and **0% skipped routing weight**.
-- **16 Wave32 GGUF MoE HIP Kernels (`0` VGPR spill):** Native RDNA 4 GPU dequantization and fused SwiGLU/accumulators for `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `Q2_0`, `MXFP4`, `NVFP4`, plus native `Q4_K` / `Q5_K` / `Q6_K` `lm_head`.
-- **`FP8_SWZ16x32` Swizzled Dense WMMA Tiles:** Swizzled FP8 dense weight layout delivering **+11.1% decode throughput** on `GSQ-RCO IQ3_S` with DFlash 2.
-- **`inkling2_loop` GGUF Loader & Header Advisor:** Fast (<20 ms) header-only GGUF validator checking architecture and GPU quant types and estimating VRAM budgets across `32K`–`128K` (`k8v4` & `fp8`).
-- **Embedded Web UI (`GET /`), Standby Mode & Hot-Reload:** Run `fulltide.cmd` with no `.env` to enter Standby mode on `http://127.0.0.1:8890`, browse local folders/drives, inspect GGUFs, load/unload/hot-reload models (freeing 100% VRAM before loading the next model), save `.env`, and chat with streaming SSE + collapsible `<thinking>` drawer.
-- **Live `/expert-map` with 0 ms Closed Overhead:** Lock-free `AtomicU64` poll tracking skips device-to-host route copies whenever the Expert Map is closed (`0.00 ms` hot-path overhead), and streams live `3,072 / 3,072` residency + animated token routes when open.
-- **Pageable `SeqSnapshot` (`174.4 MiB` shared RAM):** Stores prefix-cache snapshots in pageable host RAM via a single 16 MiB pinned staging buffer instead of consuming multi-GB page-locked host memory (`hipError_t=719` safe).
-- **Sampling & Reasoning Controls:** Supports `top_k=0`, `min_p`, and `SMALLTIDE_REASONING_EFFORT` / `SMALLTIDE_REASONING_EFFORT_OVERRIDE` / `SMALLTIDE_REASONING_PRESERVE`.
+It is an MIT-licensed fork of [`raspy135/SmallTide`](https://github.com/raspy135/SmallTide) (Ryan Kojima), written in standalone Rust and native RDNA 4 HIP kernels. There is no `llama.cpp`, `ggml`, `rocBLAS`, or Python in the inference path.
 
 ---
 
-## Verified Performance (RX 9060 XT 16 GB, `gfx1200`, Windows 11)
+## Benchmarks (RX 9060 XT 16 GB, Windows 11)
 
-**Plain `T=1`** (speculative decoding OFF) and **DFlash 2 Lossless** (speculative decoding ON, exact rejection sampling) are reported strictly separately.
+All numbers below were measured on the same Radeon RX 9060 XT 16 GB (`gfx1200`, Windows 11) running Inkling-2-Mini. **Plain `T=1`** (speculative decoding off) and **DFlash 2 Lossless** (exact rejection sampling on) are reported separately.
 
-### `GSQ-RCO IQ3_S` (`11.4 GB` disk — Recommended Quality)
+### Cross-engine comparison
 
-| Mode / Benchmark | Config | Speed / Result | VRAM / Notes |
-| --- | --- | --- | --- |
-| **DFlash 2 Lossless** (`128K` API) | `128K k8v4 + DFlash 2` | **101.84 tok/s** med / **106.72 tok/s** avg | `12.91 / 13.41 GiB`, `0` spill |
-| **DFlash 2 Lossless** (`48K` API / ABBA) | `48K k8v4 + DFlash 2` | **104.20 tok/s** med (`89.30` ABBA quicksort) | `3,072 / 3,072` experts resident |
-| **Context Ceiling** (`k8v4 + DFlash 2`) | `144K` clean / `160K` DXGI max | `0` spill | `174.4 MiB` shared RAM (`SeqSnapshot`) |
-| **Plain `T=1`** (DFlash 2 OFF) | `64K fp8` | **57.74 tok/s** API (`57.16` ABBA) | Deterministic single-token path |
-| **Agentic (OpenCode)** | `4/4` tasks | **96.6 tok/s** median | Full tool-calling pass |
-| **Parity & Long-Context Recall** | Tier-1 parity / `55.8K` NIAH | **3/3** `cos = 1.0`, `KLD <= 5.05e-10` · **3/3** needles | Exact CPU/GPU parity & zero-drop recall |
+| Engine & model | Plain `T=1` decode | DFlash 2 lossless | Prompt prefill (`pp4k`) | 0-spill context | OpenCode (4 repos) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `llama.cpp` Vulkan (`b12588`, `UD-Q2_K_XL`) | `10.8 tok/s` | n/a | `186 tok/s` (`pp512`) | `< 8K` | n/a |
+| `llama.cpp` ROCm (`b12651`, `UD-Q2_K_XL`, tuned) | `45.4 tok/s` | n/a | `459 tok/s` | `~32.8K` | `4/4` · `292.9 s` med (`~40 tok/s`) |
+| Upstream `SmallTide v0.1.1` *(community report)* | n/a | `48–71 tok/s` | n/a | `2,187/3,072` experts | n/a |
+| **FullTide v0.1.0** (`GSQ-RCO IQ3_S`, ~99% quality) | **`57.7 tok/s`** | **`96–107 tok/s`** | **`1,577 tok/s`** (`1,775` pure) | **`128K–144K`** (`k8v4`) | `96.6 tok/s` med (`3/4`, `4/4` retry) |
+| **FullTide v0.1.0** (`UD-Q2_K_XL`, max speed) | **`65.9 tok/s`** | **`119.0 tok/s`** ABBA | **`1,665 tok/s`** (`1,863` pure) | **`64K+`** (`~5 GiB` free) | **`4/4` · `130.1 s` med (`88.5–102 tok/s`)** |
 
-### `UD-Q2_K_XL` (`9.1 GB` disk — Fastest / Extra VRAM Headroom)
+In practice on an RX 9060 XT:
+- **2.2×–2.5× faster than `llama.cpp` ROCm** on real coding sessions (`130.1 s` vs `292.9 s` median on OpenCode, `2.25×` faster wall-clock), and **1.3×–1.45× faster** even with speculative decoding turned off.
+- **~1.5×–2× faster than upstream SmallTide** because every routed expert stays on-card (`3,072 / 3,072` vs `2,187 / 3,072`).
+- **3.4×–3.8× faster prompt prefill** (`1,577–1,775 tok/s` vs `459 tok/s` on `llama.cpp` ROCm).
+- **4× more zero-spill context** (`128K–144K` clean vs `llama.cpp` spilling into system RAM past `32.8K`).
 
-| Mode / Benchmark | Config | Speed / Result | Notes |
-| --- | --- | --- | --- |
-| **DFlash 2 Lossless** (`64K fp8`) | `64K fp8 + DFlash 2` | **119.00 tok/s** ABBA (`4.77 tok/step`) | `91.70 tok/s` med on short code; `5+ GiB` free |
-| **Plain `T=1`** (DFlash 2 OFF) | `64K fp8` | **65.91 tok/s** FLAT / **65.25 tok/s** SWZ | Single-token baseline |
-| **Prompt Prefill (`pp4k`)** | `4K` prompt | **1,665.3 tok/s** | Batched prefill |
-| **Agentic (OpenCode)** | `4/4` tasks | **88.5–102.0 tok/s** | Full tool-calling pass |
+### Detailed FullTide numbers
 
-### Comparison vs. Upstream `SmallTide v0.1.1` on RX 9060 XT 16 GB
+- **`GSQ-RCO IQ3_S` (`128K k8v4 + DFlash 2`):** `101.8 tok/s` median / `106.7 tok/s` avg (`12.91 / 13.41 GiB` VRAM, `174.4 MiB` shared RAM, `0` spill). At `48K k8v4`: `104.2 tok/s` median (`89.3 tok/s` ABBA). Holds `0` spill up to `144K` clean (`13.62 GiB`) and `160K` at the DXGI ceiling (`13.83 GiB`). Plain `T=1` (`64K fp8`): `57.7 tok/s` API (`57.2 tok/s` ABBA). Parity: `3/3` exact (`cos = 1.0`, `KLD <= 5.05e-10`) and `3/3` needle recall at `55.8K`.
+- **`UD-Q2_K_XL` (`64K fp8 + DFlash 2`):** `119.0 tok/s` ABBA (`4.77 tok/step`), `91.7 tok/s` median on short Python API prompts, `10.47 GiB` internal / `10.97 GiB` process VRAM (`~5 GiB` headroom). Plain `T=1` (`64K fp8`): `65.9 tok/s` FLAT (`65.3 tok/s` SWZ).
 
-| Engine (RX 9060 XT 16 GB, Windows 11) | Weights | Resident Experts | Decode Speed |
+---
+
+## Why FullTide is faster on 16 GB RDNA 4
+
+1. **Vs. `llama.cpp` (ROCm and Vulkan):** FullTide compiles 16 native RDNA 4 Wave32 HIP kernels for quantized GGUF MoE formats (`IQ1_S` through `IQ4_NL`, `Q2_0`, `MXFP4`, `NVFP4`, plus `Q4_K`/`Q5_K`/`Q6_K` `lm_head`) with zero VGPR spill, pairs them with `FP8_SWZ16x32` swizzled dense WMMA tiles (+11.1% decode on `IQ3_S + DFlash 2`), runs lossless DFlash 2 speculative decoding, and uses a paged `k8v4` KV cache with pageable `SeqSnapshot` prefix caching (`174.4 MiB` shared RAM).
+2. **Vs. upstream `SmallTide`:** Upstream SmallTide streams ~21 GB of native safetensors weights from system RAM or NVMe on a 16 GB card, leaving `~885` experts off-card and triggering PCIe rescues. FullTide keeps all `3,072 / 3,072` experts resident in GDDR6 with `0` PCIe rescues, `0%` skipped routing weight, and ~40–50% fewer bytes read per token on the RX 9060 XT's 320 GB/s memory bus.
+3. **Built-in Web UI and live `/expert-map`:** Launching `fulltide.cmd` with no `.env` enters Standby mode on `http://127.0.0.1:8890`. You can browse local drives, validate GGUF headers and VRAM budgets in under 20 ms, hot-reload models (freeing 100% VRAM first), chat with streaming SSE and collapsible `<thinking>` blocks, and inspect live expert routing in `/expert-map` (`0.00 ms` overhead when closed).
+
+---
+
+## Which model should I download?
+
+| Goal | Model file | Size | Source |
 | --- | --- | ---: | --- |
-| Upstream `SmallTide v0.1.1` *(community report)* | Native safetensors + `.stide` | `2,187 / 3,072` (PCIe rescues) | `48–71 tok/s` |
-| **FullTide v0.1.0** (`GSQ-RCO IQ3_S + DFlash 2`) | GGUF `IQ3_S` | **`3,072 / 3,072` (100% VRAM)** | **`101.84–106.72 tok/s`** (`128K k8v4`) |
-| **FullTide v0.1.0** (`UD-Q2_K_XL + DFlash 2`) | GGUF `UD-Q2_K_XL` | **`3,072 / 3,072` (100% VRAM)** | **`119.00 tok/s`** (`64K fp8` ABBA) |
+| **Best quality (recommended)** | `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` (~99% fidelity, `128K k8v4`) | 11.4 GB | [`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) |
+| **Maximum speed / extra VRAM** | `Inkling-2-Mini-UD-Q2_K_XL.gguf` (`~5 GiB` free at `64K`) | 9.1 GB | [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) |
+
+**Optional lossless drafter (~1.8× faster decode, exact output):** Download [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (`config.json` + `model.safetensors`, `944 MB` on disk / `395 MiB` VRAM).
 
 ---
 
-## Supported Hardware (RDNA 4)
+## Supported GPUs (RDNA 4)
 
-`fulltide.exe` embeds ahead-of-time compiled `.hsaco` GPU kernels for both `gfx1201` and `gfx1200` and selects the matching architecture at runtime.
+`fulltide.exe` embeds ahead-of-time compiled `.hsaco` kernels for both `gfx1200` and `gfx1201` and selects the right binary at startup.
 
-| Architecture | Cards | Kernel Status | Hardware Status |
-| --- | --- | --- | --- |
-| `gfx1200` | **Radeon RX 9060 XT 16 GB** | Compiled & ELF-verified (`Wave32`, `0` spill) | **Verified** on Windows 11 (Adrenalin `>= 26.10.44`) — all primary benchmarks above. |
-| `gfx1201` | **Radeon RX 9070 / RX 9070 XT / Radeon AI PRO R9700** | Dual-arch `.hsaco` compiled & ELF-verified (`Wave32`, `0` spill) and embedded in `fulltide.exe` | **Untested live on `gfx1201` hardware.** Upstream & RX 9070 / 9070 XT testers are warmly invited to run `.\fulltide.cmd probe` and report results! |
+| Arch | GPUs | Status |
+| --- | --- | --- |
+| `gfx1200` | Radeon RX 9060 XT 16 GB | **Verified live** on Windows 11 (Adrenalin `>= 26.10.44`). All benchmarks above were run on this card. |
+| `gfx1201` | Radeon RX 9070 / RX 9070 XT / AI PRO R9700 | **Compiled & ELF-verified (`Wave32`, `0` spill), untested on hardware.** RX 9070 / 9070 XT owners and upstream SmallTide testers are very welcome to run `.\fulltide.cmd probe` and share results. |
 
-> **Note:** 8 GB cards and RDNA 3 (`gfx1100`) or older GPUs are not supported.
+8 GB cards and RDNA 3 (`gfx1100`) or older GPUs are not supported.
 
 ---
 
-## Quick Start (Windows 11 — No Rust or ROCm SDK Needed)
+## Quick start (Windows 11)
 
-1. **Download and extract** `FullTide-v0.1.0-windows-x64-rdna4.zip`.
-2. **Download a GGUF model + DFlash 2 drafter** into `models/` (or anywhere on disk):
-   - **Recommended Quality (~99% fidelity, `11.4 GB`):** [`ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) → `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`
-   - **Fastest / Extra VRAM Headroom (`9.1 GB`):** [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) → `Inkling-2-Mini-UD-Q2_K_XL.gguf`
-   - **Lossless Accelerator (~1.8x speed, `944 MB` disk / `395 MiB` VRAM):** [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (`config.json` + `model.safetensors`)
-3. **Launch FullTide:**
+No Rust toolchain or ROCm SDK is needed to run a release build.
+
+1. Download and extract `FullTide-v0.1.0-windows-x64-rdna4.zip`.
+2. Put your chosen `.gguf` file (and optional `Inkling-2-Mini-DFlash2` folder) in `models/` or anywhere on disk.
+3. Run `fulltide.cmd` (or double-click it):
 
 ```powershell
 .\fulltide.cmd
 ```
 
-Double-clicking `fulltide.cmd` (or running it without arguments) starts the server on `http://127.0.0.1:8890` (entering **Standby** mode if no `.env` is configured yet) and opens the embedded **Web UI** in your default browser:
+This starts the local server on `http://127.0.0.1:8890` and opens the Web UI. From **Models & Config**, pick your GGUF and drafter, select a preset (`128K k8v4 + DFlash2`, `64K k8v4 + DFlash2`, `48K k8v4 + DFlash2`, or `64K fp8 Plain T=1`), click **Load Model**, and optionally **Save to `.env`**.
 
-- **Chat:** Streaming SSE client to `/v1/chat/completions`, collapsible `<thinking>` reasoning drawer, live `tok/s` / TTFT / context counter, reasoning effort (`low`/`medium`/`high`), temperature, `max_tokens`, and Stop button.
-- **Models & Config:** Built-in model advisor, local folder/drive browser, auto-scanner (`./models`), instant <20 ms GGUF Inspector & VRAM estimator, one-click presets (`128K k8v4 + DFlash2`, `64K k8v4 + DFlash2`, `48K k8v4 + DFlash2`, `64K fp8 Plain T=1`), **Load Model** / **Unload** hot-reload, and **Save to `.env`**.
-- **Expert Map:** Embedded live `/expert-map` view showing `3,072 / 3,072` VRAM residency and active token routes (`0.00 ms` overhead when closed).
-- **API & Telemetry:** OpenAI endpoint URL, copyable `opencode.json` + `curl` snippets, and live `/v1/tide/stats` & hardware status.
-
-### CLI Commands
+### Useful CLI commands
 
 ```powershell
-.\fulltide.cmd probe                          # Verify HIP runtime, GPU, and embedded RDNA 4 kernels
-.\fulltide.cmd vram-probe                     # Measure DXGI resident VRAM budget vs shared memory
-.\fulltide.cmd serve .env --open              # Start HTTP server + Web UI using .env and open browser
+.\fulltide.cmd probe                          # Check HIP runtime, GPU arch, and embedded kernels
+.\fulltide.cmd vram-probe                     # Check DXGI VRAM budget vs shared memory
+.\fulltide.cmd serve .env --open              # Start server with .env and open the Web UI
 .\fulltide.cmd run -p "Hello world" -n 256    # One-shot CLI generation
 ```
 
 ---
 
-## OpenCode Configuration
+## OpenCode setup
 
-Point OpenCode (or any OpenAI-compatible client) at `http://127.0.0.1:8890/v1` with model `inkling-2-mini`:
+Point OpenCode (or any OpenAI-compatible client) to `http://127.0.0.1:8890/v1` using model `inkling-2-mini`:
 
 ```json
 {
@@ -124,20 +117,21 @@ Point OpenCode (or any OpenAI-compatible client) at `http://127.0.0.1:8890/v1` w
 }
 ```
 
+Sampling and reasoning options supported in `.env` and API requests: `top_k=0`, `min_p`, `SMALLTIDE_REASONING_EFFORT`, `SMALLTIDE_REASONING_EFFORT_OVERRIDE`, and `SMALLTIDE_REASONING_PRESERVE`.
+
 ---
 
-## Building from Source
+## Building from source
 
 Prerequisites on Windows 11:
-- **[Rust](https://rustup.rs/)** (MSVC toolchain)
-- **AMD ROCm HIP SDK for Windows** (`hipcc.exe`, auto-detected under `C:\Program Files\AMD\ROCm\*\bin\` or `ROCM_PATH` / `SMALLTIDE_HIPCC`)
-- Note: FullTide bundles `tools/stlshim/cmath` so `hipcc` compiles cleanly with MSVC 14.51 `<cmath>` out of the box (no manual system header edits).
+- [Rust](https://rustup.rs/) (MSVC toolchain)
+- AMD ROCm HIP SDK for Windows (`hipcc.exe`, auto-detected in `C:\Program Files\AMD\ROCm\*\bin\`, `ROCM_PATH`, or `SMALLTIDE_HIPCC`)
+
+FullTide bundles `tools/stlshim/cmath` so `hipcc` builds cleanly against MSVC 14.51 `<cmath>` without editing system headers.
 
 ```powershell
 # Build release fulltide.exe (embeds both gfx1201 and gfx1200 .hsaco kernels)
 .\fulltide.cmd build
-# or directly:
-cargo build --release -p smalltide-cli
 
 # Run workspace tests
 cargo test --release --workspace
@@ -148,14 +142,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 
 ---
 
-## Troubleshooting & Driver Notes (Windows 11)
+## Windows driver notes
 
-- **AMD Adrenalin `>= 26.10.44` required:** Adrenalin `26.5.1`–`26.9.1` had a WDDM residency cap bug (~8 GiB cap). Upgrade to **Adrenalin 26.10.44 or newer** (ships `amdhip64_7.dll`).
-- **Headless / secondary GPU (`SMALLTIDE_IDLE_HEARTBEAT_MS=1000`):** Leave `SMALLTIDE_IDLE_HEARTBEAT_MS=1000` enabled in `.env` so Windows WDDM does not put an idle GPU to sleep and evict VRAM to shared system RAM.
-- **Browser / desktop VRAM contention:** If your monitor is plugged into the RX 9060 XT / 9070 XT, assign browsers/Electron apps to integrated graphics in **Windows Settings → System → Display → Graphics → Power saving** to keep maximum VRAM headroom for `128K` context.
+- **Adrenalin `>= 26.10.44` required:** Adrenalin `26.5.1` through `26.9.1` had a WDDM residency cap bug (~8 GiB). Use **Adrenalin 26.10.44 or newer** (ships `amdhip64_7.dll`).
+- **Idle GPU eviction:** Keep `SMALLTIDE_IDLE_HEARTBEAT_MS=1000` in `.env` so Windows WDDM does not sleep an idle GPU and evict model weights to shared RAM.
+- **Desktop VRAM headroom:** If your display is plugged into the RX 9060 XT / 9070 XT, assign browsers and Electron apps to integrated graphics in **Windows Settings > System > Display > Graphics > Power saving** to keep enough free VRAM for `128K` context.
 
 ---
 
-## License & Attributions
+## License
 
-Repository code is [MIT-licensed](LICENSE) (`Copyright (c) 2026 Ryan Kojima`, `Copyright (c) 2026 42Eoghan (FullTide fork)`). See [CREDITS.md](CREDITS.md) for full upstream, model, quantization, and library attributions, and [LIMITATIONS.md](LIMITATIONS.md) for known constraints.
+MIT License (`Copyright (c) 2026 Ryan Kojima`, `Copyright (c) 2026 42Eoghan (FullTide fork)`). See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md), and [LIMITATIONS.md](LIMITATIONS.md).
