@@ -158,6 +158,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
 
 ---
 
+## Web UI & Live Expert Map
+
+FullTide ships an embedded Web UI (`http://127.0.0.1:8890`) with Standby/hot-reload model management, a fast GGUF header & 16 GB VRAM budget inspector, one-click presets (`128K` / `64K` / `48K` `k8v4 + DFlash2`, `64K fp8 Plain T=1`), streaming Chat with collapsible `<thinking>` blocks, and a live 3D **Expert Map** (`/expert-map`) visualizing all `3,072 / 3,072` resident MoE experts with `0.00 ms` hot-path overhead when closed.
+
+![FullTide Web UI — Models & Config](docs/gui.png)
+
+![FullTide Live 3D Expert Map](docs/expert-map.png)
+
+---
+
 ## License
 
 MIT License (`Copyright (c) 2026 Ryan Kojima`, `Copyright (c) 2026 42Eoghan (FullTide fork)`). See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md), and [LIMITATIONS.md](LIMITATIONS.md).
