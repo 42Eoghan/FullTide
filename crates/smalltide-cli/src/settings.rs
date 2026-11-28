@@ -76,40 +76,44 @@ pub fn load_dotenv(explicit: Option<&std::path::Path>) -> Option<PathBuf> {
 /// whole model, which exhausts a 32 GB machine in seconds (ROCm/TheRock#7221). The GPU is idle
 /// that long while the server waits for a request, and also while the model loads from a cold
 /// disk, so the beat cannot live in the request loop.
+static HEARTBEAT_ONCE: std::sync::Once = std::sync::Once::new();
+
 fn spawn_gpu_heartbeat(backend: Arc<HipBackend>) {
     let ms = parse("SMALLTIDE_IDLE_HEARTBEAT_MS", 1000usize, "milliseconds (0 = off)");
     if ms == 0 {
         return;
     }
-    const WORDS: usize = 4 << 20; // 16 MiB of f32
-    let (stream, buf) = match (backend.create_stream(smalltide_core::backend::QueueKind::Compute), backend.alloc_device(WORDS * 4)) {
-        (Ok(s), Ok(b)) => (s, b),
-        _ => {
-            eprintln!("[heartbeat] could not set up the idle GPU heartbeat");
-            return;
-        }
-    };
-    std::thread::spawn(move || {
-        let mut seen = backend.launch_epoch();
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-            // The engine queued GPU work since the last look: the card is awake, and a beat now
-            // would only get in the way (waiting for it stalls the engine's own launches, which
-            // tripled the time of a 58K-token prefill).
-            let now = backend.launch_epoch();
-            if now != seen {
-                seen = now;
-                continue;
-            }
-            // A few milliseconds of real work: 16 passes over the buffer.
-            let beat = (0..16).try_for_each(|_| backend.zero_f32(buf, WORDS, stream)).and_then(|_| backend.sync_stream(stream));
-            if let Err(e) = beat {
-                // A lost GPU context fails every later launch too: say it once and stop.
-                eprintln!("[heartbeat] stopped: {e}");
+    HEARTBEAT_ONCE.call_once(|| {
+        const WORDS: usize = 4 << 20; // 16 MiB of f32
+        let (stream, buf) = match (backend.create_stream(smalltide_core::backend::QueueKind::Compute), backend.alloc_device(WORDS * 4)) {
+            (Ok(s), Ok(b)) => (s, b),
+            _ => {
+                eprintln!("[heartbeat] could not set up the idle GPU heartbeat");
                 return;
             }
-            seen = backend.launch_epoch();
-        }
+        };
+        std::thread::spawn(move || {
+            let mut seen = backend.launch_epoch();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+                // The engine queued GPU work since the last look: the card is awake, and a beat now
+                // would only get in the way (waiting for it stalls the engine's own launches, which
+                // tripled the time of a 58K-token prefill).
+                let now = backend.launch_epoch();
+                if now != seen {
+                    seen = now;
+                    continue;
+                }
+                // A few milliseconds of real work: 16 passes over the buffer.
+                let beat = (0..16).try_for_each(|_| backend.zero_f32(buf, WORDS, stream)).and_then(|_| backend.sync_stream(stream));
+                if let Err(e) = beat {
+                    // A lost GPU context fails every later launch too: say it once and stop.
+                    eprintln!("[heartbeat] stopped: {e}");
+                    return;
+                }
+                seen = backend.launch_epoch();
+            }
+        });
     });
 }
 
@@ -158,6 +162,8 @@ pub enum PoolBudget {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub model_dir: PathBuf,
+    /// Optional path to a standalone GGUF checkpoint (`SMALLTIDE_GGUF`), bypassing safetensors/`experts.stide`.
+    pub gguf_path: Option<PathBuf>,
     pub max_ctx: usize,
     pub rescue_policy: RescuePolicy,
     pub nvfp4_slots: Option<usize>,
@@ -183,11 +189,22 @@ pub struct Settings {
     /// Concurrent sequences served by `serve` (lane 0 has `max_ctx`, the others `lane_ctx`).
     pub lanes: usize,
     pub lane_ctx: usize,
+    /// Optional explicit KV pool token ceiling (overrides `SMALLTIDE_KV_TOKENS` when hot-reloading from Web UI).
+    pub kv_tokens_override: Option<usize>,
     /// Global KV format: false = FP8 K + FP8 V (`fp8`), true = FP8 K + Q4_asym32 V (`k8v4`).
     pub kv_v_q4: bool,
 }
 
 impl Settings {
+    pub fn has_startup_model(&self) -> bool {
+        if let Some(gguf) = &self.gguf_path {
+            return gguf.is_file();
+        }
+        self.model_dir.join("tokenizer.json").is_file()
+            && self.model_dir.join("model-00001-of-00001.safetensors").is_file()
+            && self.model_dir.join("experts.stide").is_file()
+    }
+
     pub fn from_env() -> Self {
         let rescue_threshold: f32 = parse("SMALLTIDE_RESCUE_THRESHOLD", 0.25, "a number in [0, 1]");
         let rescue_policy = match var("SMALLTIDE_RESCUE_MODE").as_deref().unwrap_or("threshold") {
@@ -226,6 +243,7 @@ impl Settings {
         Self {
             lanes: parse("SMALLTIDE_LANES", 4usize, "a lane count >= 1").max(1),
             lane_ctx: parse("SMALLTIDE_LANE_CTX", 8192usize, "a token count"),
+            kv_tokens_override: None,
             kv_v_q4,
             priors_path,
             priors_update: parse::<u8>("SMALLTIDE_PRIORS_UPDATE", 1, "0 or 1") != 0,
@@ -240,6 +258,7 @@ impl Settings {
             },
             dflash2_dir: var("SMALLTIDE_DFLASH2_DIR").map(PathBuf::from),
             model_dir,
+            gguf_path: var("SMALLTIDE_GGUF").map(PathBuf::from),
             max_ctx: parse("SMALLTIDE_MAX_CTX", 16_384, "a token count"),
             rescue_policy,
             nvfp4_slots: parse_auto("SMALLTIDE_NVFP4_SLOTS"),
@@ -249,8 +268,8 @@ impl Settings {
             ram_gb: parse("SMALLTIDE_RAM_GB", 10.0, "GiB"),
             batched_prefill,
             profile: parse::<u8>("SMALLTIDE_PROFILE", 0, "0 or 1") != 0,
-            host: var("SMALLTIDE_HOST").unwrap_or_else(|| "0.0.0.0".into()),
-            port: parse("SMALLTIDE_PORT", 8000, "a port number"),
+            host: var("SMALLTIDE_HOST").unwrap_or_else(|| "127.0.0.1".into()),
+            port: parse("SMALLTIDE_PORT", 8890, "a port number"),
         }
     }
 }
@@ -262,10 +281,230 @@ pub struct Loaded {
     pub backend: Arc<HipBackend>,
     pub nvfp4_slots: usize,
     pub mxfp8_slots: usize,
+    pub lm_head_fmt: String,
+    pub is_gguf: bool,
+}
+
+/// Parses `SMALLTIDE_DENSE_FMT` (`fp8` default or `bf16`).
+fn try_parse_dense_bf16() -> Result<bool, String> {
+    match std::env::var("SMALLTIDE_DENSE_FMT")
+        .unwrap_or_else(|_| "fp8".into())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "fp8" | "" => Ok(false),
+        "bf16" => Ok(true),
+        other => Err(format!("SMALLTIDE_DENSE_FMT={other:?} is invalid (expected fp8 or bf16)")),
+    }
+}
+
+/// Computes `(extra_lanes, lane_ctx, kv_pool_pages, kv_max_pages, single_page_bytes, est_kv_bytes)`
+/// for unified hybrid paged KV (shared across local layers, global layers, and DFlash 2).
+fn compute_kv_plan(s: &Settings, cfg: &Inkling2Config, lanes: usize) -> (usize, usize, Option<usize>, Option<usize>, usize, usize) {
+    let global_head_bytes = if s.kv_v_q4 { (128 + 4) + (64 + 16) } else { 2 * (128 + 4) };
+    let global_per_pos = 8 * 8 * global_head_bytes;
+    let extra_lanes = lanes.max(1) - 1;
+    let lane_ctx = s.lane_ctx.min(s.max_ctx).max(cfg.local_window_size);
+    let page = smalltide_model_inkling2::kv_pager::PAGE_POS;
+    let n_glob = smalltide_model_inkling2::kv_pager::NUM_GLOBAL_LAYERS;
+    let single_page_bytes = page * cfg.num_key_value_heads * global_head_bytes;
+    let default_kv_tokens = s.max_ctx + extra_lanes * lane_ctx;
+    let kv_tokens = s
+        .kv_tokens_override
+        .unwrap_or_else(|| parse("SMALLTIDE_KV_TOKENS", default_kv_tokens, "a token count"));
+    let kv_paged = std::env::var("SMALLTIDE_KV_PAGED").map_or(true, |v| v.trim() != "0");
+    let kv_max_pages = kv_paged.then(|| n_glob * kv_tokens.div_ceil(page) + 256 * lanes.max(1));
+    let kv_initial_tokens = s
+        .kv_tokens_override
+        .unwrap_or_else(|| parse("SMALLTIDE_KV_INITIAL_TOKENS", kv_tokens, "a token count"));
+    let kv_pool_pages = kv_max_pages.map(|max_p| {
+        let init_p = (n_glob * kv_initial_tokens.div_ceil(page) + 256).max(320);
+        init_p.min(max_p)
+    });
+    let est_kv_bytes = match kv_pool_pages {
+        Some(p) => p * single_page_bytes + lanes.max(1) * 4 * 1024 * 1024 + 64 * 1024 * 1024,
+        None => 40 * (2 * 8 * cfg.local_window_size * 132)
+            + s.max_ctx * global_per_pos
+            + 64 * 1024 * 1024
+            + extra_lanes * (40 * (2 * 8 * (cfg.local_window_size + 128) * 132) + lane_ctx * global_per_pos),
+    };
+    (extra_lanes, lane_ctx, kv_pool_pages, kv_max_pages, single_page_bytes, est_kv_bytes)
+}
+
+/// Locates `incoai/Inkling-2-Mini-DFlash2/model.safetensors` from explicit env or standard sibling paths.
+fn find_dflash2_path(s: &Settings, primary_path: &std::path::Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(d) = s.dflash2_dir.as_ref() {
+        candidates.push(d.join("model.safetensors"));
+        candidates.push(d.clone());
+    } else {
+        candidates.push(primary_path.join("dflash2").join("model.safetensors"));
+        if let Some(parent) = primary_path.parent() {
+            candidates.push(parent.join("Inkling-2-Mini-DFlash2").join("model.safetensors"));
+        }
+        candidates.push(PathBuf::from("models/Inkling-2-Mini-DFlash2/model.safetensors"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Loads the engine directly from a standalone GGUF checkpoint (`SMALLTIDE_GGUF`), keeping all
+/// 3,072 MoE experts 100%-resident in GDDR6 alongside FP8 dense, native Q4_K `lm_head`, and optional DFlash 2.
+fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize) -> Result<Loaded, String> {
+    if !gguf_path.is_file() {
+        return Err(format!("GGUF file not found: '{}'", gguf_path.display()));
+    }
+    let cfg = Inkling2Config::default();
+    let t_start = Instant::now();
+    let dense_bf16 = try_parse_dense_bf16()?;
+
+    let gguf = smalltide_io::gguf::Gguf::open(gguf_path).map_err(|e| format!("open GGUF: {e}"))?;
+    let tok = BpeTokenizer::from_gguf(&gguf).map_err(|e| format!("load BPE tokenizer from GGUF: {e}"))?;
+    let dense_host = Inkling2DenseHost::load_from_gguf(&cfg, &gguf, gguf_path, dense_bf16)
+        .map_err(|e| format!("load GGUF dense weights: {e}"))?;
+    if dense_bf16 {
+        println!(
+            "[dense] native BF16 dense weights ({:.2} GiB VRAM; set SMALLTIDE_DENSE_FMT=fp8 for compact ~0.91 GiB)",
+            dense_host.total_vram_bytes() as f64 / (1u64 << 30) as f64
+        );
+    }
+
+    let backend = Arc::new(HipBackend::new_auto().map_err(|e| format!("init HipBackend: {e}"))?);
+    spawn_gpu_heartbeat(backend.clone());
+    let info_before = backend.device_info().map_err(|e| format!("device_info before: {e}"))?;
+    let dense_gpu = Inkling2DenseGpu::upload(backend.clone(), dense_host)
+        .map_err(|e| format!("upload GGUF dense GPU: {e}"))?;
+    smalltide_model_inkling2::engine::set_prefill_chunk(parse("SMALLTIDE_PREFILL_CHUNK", 512usize, "a token count (64 to 1024)"));
+
+    let (extra_lanes, lane_ctx, kv_pool_pages, _kv_max_pages, _single_page_bytes, _est_kv_bytes) =
+        compute_kv_plan(s, &cfg, lanes);
+
+    let drafter = if s.spec {
+        if s.drafter_kind == "dspark" {
+            return Err("SMALLTIDE_DRAFTER=dspark is not supported with GGUF; use dflash2".into());
+        }
+        let dflash2_path = find_dflash2_path(s, gguf_path);
+        let Some(path) = dflash2_path else {
+            return Err(
+                "Speculative DFlash 2 is enabled (spec=true), but model.safetensors was not found. \
+                 Set the DFlash 2 folder or disable speculative decoding."
+                    .into(),
+            );
+        };
+        let t = Instant::now();
+        let paged = kv_pool_pages.is_some();
+        let d = smalltide_model_inkling2::drafter::Drafter::load_dflash2(
+            backend.clone(),
+            &path,
+            &dense_gpu,
+            cfg.unpadded_vocab_size,
+            s.max_ctx,
+            smalltide_model_inkling2::engine::prefill_chunk(),
+            lanes.max(1),
+            paged,
+        )
+        .map_err(|e| format!("load DFlash2 drafter (model.safetensors): {e}"))?;
+        println!(
+            "[spec] DFlash2 drafter loaded ({:.0} MiB VRAM, window=2048, {}, {:.1}s) from {}",
+            d.vram_bytes() as f64 / (1u64 << 20) as f64,
+            if paged { "shared paged KV" } else { "private KV rings" },
+            t.elapsed().as_secs_f64(),
+            path.display()
+        );
+        Some(d)
+    } else {
+        None
+    };
+
+    let tide = TideExecutor::new_gguf_dummy(backend.clone(), cfg.clone())
+        .map_err(|e| format!("TideExecutor GGUF dummy: {e}"))?;
+    let mut engine = Inkling2Engine::new(cfg.clone(), dense_gpu, tide, s.max_ctx, kv_pool_pages, s.kv_v_q4)
+        .map_err(|e| format!("create Inkling2Engine (GGUF): {e}"))?;
+    if extra_lanes > 0 {
+        engine.add_lanes(extra_lanes, lane_ctx).map_err(|e| format!("allocate lanes: {e}"))?;
+    }
+    if let Some(d) = drafter {
+        engine.attach_drafter(d).map_err(|e| format!("attach DFlash2 drafter: {e}"))?;
+    }
+    let kv_fmt = if s.kv_v_q4 { "k8v4" } else { "fp8" };
+    match engine.kv_pool_info() {
+        Some((pages, _, per, bytes)) => {
+            println!(
+                "[kv] unified paged ({kv_fmt}): {} lane(s) share {} single-layer pages x {} pos ({:.2} GiB, all 40 local + 8 global{}); any seq up to {} ctx",
+                lanes.max(1),
+                pages,
+                per,
+                (pages * bytes) as f64 / (1u64 << 30) as f64,
+                if engine.drafter_is_dflash2() { " + DFlash2" } else { "" },
+                s.max_ctx
+            );
+        }
+        None if extra_lanes > 0 => println!("[lanes] ({kv_fmt}) {} concurrent sequences (lane 0: {} ctx, lanes 1..: {} ctx)", lanes, s.max_ctx, lane_ctx),
+        None => {}
+    }
+    engine.preallocate_rows_buffers().map_err(|e| format!("allocate rows buffers: {e}"))?;
+
+    let pool = smalltide_model_inkling2::gguf_experts::GgufExpertPool::upload_from_gguf(
+        backend.clone(),
+        &cfg,
+        &gguf,
+        gguf_path,
+    )
+    .map_err(|e| format!("upload GGUF experts: {e}"))?;
+    let (head_gbps, tail_gbps) = pool
+        .probe_vram_bandwidth(engine.tide.compute_stream)
+        .map_err(|e| format!("probe GGUF VRAM bandwidth: {e}"))?;
+    let n_experts_resident = pool.total_experts;
+    engine.attach_gguf_experts(pool);
+
+    let lm_fmt = if engine.dense.unembed_fp8.is_q4_k {
+        "Q4_K"
+    } else if engine.dense.unembed_fp8.is_bf16 {
+        "BF16"
+    } else if engine.dense.unembed_fp8.is_swz {
+        "FP8_SWZ"
+    } else {
+        "FP8"
+    }
+    .to_string();
+    let gib = (1u64 << 30) as f64;
+    let info = backend.device_info().map_err(|e| format!("device_info ready: {e}"))?;
+    let used_gib = info_before.free_vram_bytes.saturating_sub(info.free_vram_bytes) as f64 / gib;
+    println!(
+        "[Ready in {:.2}s] GGUF 100%-VRAM ({}/{} experts, lm_head={}) | used {:.2} GiB, free {:.2}/{:.2} GiB | GDDR6 BW head={:.1} tail={:.1} GB/s | KV({} ctx): {:.2} GiB{}",
+        t_start.elapsed().as_secs_f64(),
+        n_experts_resident,
+        n_experts_resident,
+        lm_fmt,
+        used_gib,
+        info.free_vram_bytes as f64 / gib,
+        info.total_vram_bytes as f64 / gib,
+        head_gbps,
+        tail_gbps,
+        s.max_ctx,
+        engine.kv_vram_bytes() as f64 / gib,
+        if engine.drafter_is_dflash2() { " | DFlash2 ON" } else { "" },
+    );
+    Ok(Loaded { engine, tok, backend, nvfp4_slots: 0, mxfp8_slots: 0, lm_head_fmt: lm_fmt, is_gguf: true })
+}
+
+/// Fallible engine builder used by `serve` (hot-reload / standby) and `build_engine`.
+pub fn try_build_engine(s: &Settings, lanes: usize) -> Result<Loaded, String> {
+    if let Some(gguf_path) = s.gguf_path.as_ref() {
+        return try_build_engine_gguf(s, gguf_path, lanes);
+    }
+    try_build_engine_stide(s, lanes)
 }
 
 /// Loads tokenizer + dense weights, sizes and fills the expert pools, and prints the ready line.
 pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
+    try_build_engine(s, lanes).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
+}
+
+fn try_build_engine_stide(s: &Settings, lanes: usize) -> Result<Loaded, String> {
     let cfg = Inkling2Config::default();
     let dir = s.model_dir.as_path();
     let t_start = Instant::now();
@@ -274,86 +513,41 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
     let dense_path = dir.join("model-00001-of-00001.safetensors");
     let pack_path = dir.join("experts.stide");
     if !tok_path.exists() || !dense_path.exists() {
-        eprintln!(
-            "error: Inkling-2-Mini weights not found in '{}'.\n\
-             Run `.\\smalltide.cmd setup` to download and pack the model,\n\
-             or set SMALLTIDE_MODEL_DIR in .env to your checkpoint directory.",
+        return Err(format!(
+            "Inkling-2-Mini weights not found in '{}'. Set SMALLTIDE_GGUF or SMALLTIDE_MODEL_DIR in .env.",
             dir.display()
-        );
-        std::process::exit(1);
+        ));
     }
     if !pack_path.exists() {
-        eprintln!(
-            "error: packed expert store '{}' not found.\n\
-             Build it once (~15s) with:\n  smalltide-cli pack \"{}\" \"{}\"\n\
-             or run `.\\smalltide.cmd setup`.",
+        return Err(format!(
+            "packed expert store '{}' not found. Build it with `fulltide pack \"{}\" \"{}\"`.",
             pack_path.display(),
             dense_path.display(),
             pack_path.display()
-        );
-        std::process::exit(1);
+        ));
     }
 
-    let dense_bf16 = match std::env::var("SMALLTIDE_DENSE_FMT")
-        .unwrap_or_else(|_| "fp8".into())
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "fp8" | "" => false,
-        "bf16" => true,
-        other => {
-            eprintln!("error: SMALLTIDE_DENSE_FMT={other:?} is invalid (expected fp8 or bf16)");
-            std::process::exit(2);
-        }
-    };
-    let tok = BpeTokenizer::from_file(&tok_path).expect("load tokenizer.json");
+    let dense_bf16 = try_parse_dense_bf16()?;
+    let tok = BpeTokenizer::from_file(&tok_path).map_err(|e| format!("load tokenizer.json: {e}"))?;
     let dense_host = Inkling2DenseHost::load_from_safetensors_with_bf16(&cfg, &dense_path, dense_bf16)
-        .expect("load dense weights");
+        .map_err(|e| format!("load dense weights: {e}"))?;
     if dense_bf16 {
         println!(
             "[dense] native BF16 dense weights ({:.2} GiB VRAM; set SMALLTIDE_DENSE_FMT=fp8 for compact ~1.10 GiB)",
             dense_host.total_vram_bytes() as f64 / (1u64 << 30) as f64
         );
     }
-    let pack = StidePackReader::open(&pack_path).expect("open experts.stide");
-    let backend = Arc::new(HipBackend::new_auto().expect("init HipBackend"));
+    let pack = StidePackReader::open(&pack_path).map_err(|e| format!("open experts.stide: {e}"))?;
+    let backend = Arc::new(HipBackend::new_auto().map_err(|e| format!("init HipBackend: {e}"))?);
     spawn_gpu_heartbeat(backend.clone());
-    let dense_gpu = Inkling2DenseGpu::upload(backend.clone(), dense_host).expect("upload dense GPU");
+    let dense_gpu = Inkling2DenseGpu::upload(backend.clone(), dense_host).map_err(|e| format!("upload dense GPU: {e}"))?;
     smalltide_model_inkling2::engine::set_prefill_chunk(parse("SMALLTIDE_PREFILL_CHUNK", 1024usize, "a token count (64 to 1024)"));
 
     // Auto-size expert pools from free device memory after dense + KV + headroom.
     let nvfp4_slab = ExpertSlabLayout::for_inkling2(&cfg, DType::NVFP4).aligned_slab_bytes;
     let mxfp8_slab = ExpertSlabLayout::for_inkling2(&cfg, DType::MXFP8).aligned_slab_bytes;
-    let global_head_bytes = if s.kv_v_q4 { (128 + 4) + (64 + 16) } else { 2 * (128 + 4) };
-    let global_per_pos = 8 * 8 * global_head_bytes;
-    let est_kv_bytes = 40 * (2 * 8 * cfg.local_window_size * 132)
-        + s.max_ctx * global_per_pos
-        + 64 * 1024 * 1024;
-    // Extra lanes: their own KV (local rings + global KV of `lane_ctx`), allocated before the pools.
-    let extra_lanes = lanes.max(1) - 1;
-    let lane_ctx = s.lane_ctx.min(s.max_ctx).max(cfg.local_window_size);
-    // Unified hybrid paged KV pool (default on, even for lanes=1): one shared physical pool of
-    // single-layer pages (256 positions each) backing all 40 local sliding-window layers, 8 global
-    // layers, and 5 DFlash 2 layers across all lanes. Idle lanes hold 0 pages (0 VRAM).
-    let page = smalltide_model_inkling2::kv_pager::PAGE_POS;
-    let n_glob = smalltide_model_inkling2::kv_pager::NUM_GLOBAL_LAYERS;
-    let single_page_bytes = page * cfg.num_key_value_heads * global_head_bytes;
-    let kv_tokens = parse("SMALLTIDE_KV_TOKENS", s.max_ctx + extra_lanes * lane_ctx, "a token count");
-    let kv_paged = std::env::var("SMALLTIDE_KV_PAGED").map_or(true, |v| v.trim() != "0");
-    // Reserve 256 single-layer pages for 1 active lane's local (40x5=200) + DFlash 2 (5x9=45)
-    // sliding windows + prefill chunk slack; max_pages allows all lanes active simultaneously.
-    let kv_max_pages = kv_paged.then(|| n_glob * kv_tokens.div_ceil(page) + 256 * lanes.max(1));
-    let kv_initial_tokens = parse("SMALLTIDE_KV_INITIAL_TOKENS", kv_tokens, "a token count");
-    let kv_pool_pages = kv_max_pages.map(|max_p| {
-        let init_p = (n_glob * kv_initial_tokens.div_ceil(page) + 256).max(320);
-        init_p.min(max_p)
-    });
-    let est_kv_bytes = match kv_pool_pages {
-        Some(p) => p * single_page_bytes + lanes.max(1) * 4 * 1024 * 1024 + 64 * 1024 * 1024,
-        None => est_kv_bytes
-            + extra_lanes * (40 * (2 * 8 * (cfg.local_window_size + 128) * 132) + lane_ctx * global_per_pos),
-    };
+    let (extra_lanes, lane_ctx, kv_pool_pages, kv_max_pages, single_page_bytes, est_kv_bytes) =
+        compute_kv_plan(s, &cfg, lanes);
     // The drafter goes before the VRAM measurement so the pool budget accounts for it.
     let drafter = if s.spec {
         let find_dflash2 = || -> Option<PathBuf> {
@@ -372,11 +566,10 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         let t = Instant::now();
         let dflash2_path = if s.drafter_kind == "dspark" { None } else { find_dflash2() };
         if s.drafter_kind == "dflash2" && dflash2_path.is_none() {
-            eprintln!(
-                "error: SMALLTIDE_DRAFTER=dflash2 requested, but model.safetensors was not found.\n\
-                 Download incoai/Inkling-2-Mini-DFlash2 to models/Inkling-2-Mini-DFlash2 or set SMALLTIDE_DFLASH2_DIR."
+            return Err(
+                "SMALLTIDE_DRAFTER=dflash2 requested, but model.safetensors was not found. Set SMALLTIDE_DFLASH2_DIR."
+                    .into(),
             );
-            std::process::exit(1);
         }
         let d = if let Some(path) = dflash2_path {
             let paged = kv_pool_pages.is_some();
@@ -390,7 +583,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
                 lanes.max(1),
                 paged,
             )
-            .expect("load DFlash2 drafter (model.safetensors)");
+            .map_err(|e| format!("load DFlash2 drafter (model.safetensors): {e}"))?;
             println!(
                 "[spec] DFlash2 drafter loaded ({:.0} MiB VRAM, window=2048, {}, {:.1}s) from {}",
                 d.vram_bytes() as f64 / (1u64 << 20) as f64,
@@ -412,7 +605,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
                 lanes.max(1),
                 s.max_ctx,
             )
-            .expect("load drafter (mtp.safetensors)");
+            .map_err(|e| format!("load drafter (mtp.safetensors): {e}"))?;
             println!(
                 "[spec] DSpark drafter loaded ({:.0} MiB VRAM, kv={}, {:.1}s)",
                 d.vram_bytes() as f64 / (1u64 << 20) as f64,
@@ -425,7 +618,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
     } else {
         None
     };
-    let info_after_dense = backend.device_info().expect("device_info");
+    let info_after_dense = backend.device_info().map_err(|e| format!("device_info: {e}"))?;
     let headroom_bytes = 900 * 1024 * 1024usize;
     let (ring4, ring8) = smalltide_tide::runtime::rescue_ring_slots();
     let scratch_ring_bytes = ring4 * nvfp4_slab + ring8 * mxfp8_slab;
@@ -522,7 +715,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
     tide_cfg.max_async_vram_promotions_per_token = parse("SMALLTIDE_ASYNC_PER_TOKEN", 0usize, "a count per token");
     let ram_budget_bytes = (s.ram_gb * (1u64 << 30) as f64) as usize;
     let mut tide = TideExecutor::new(backend.clone(), cfg.clone(), tide_cfg, nvfp4_slots, mxfp8_slots, ram_budget_bytes, Some(pack))
-        .expect("create TideExecutor");
+        .map_err(|e| format!("create TideExecutor: {e}"))?;
     tide.set_mxfp8_host_mapped(mxfp8_host_mapped);
     // SMALLTIDE_RAM_PINNED_GB: this much of the RAM tier (SMALLTIDE_RAM_GB) in page-locked
     // memory. An expert whose RAM copy is page-locked uploads straight from it, with no copy
@@ -538,12 +731,13 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
 
     // Engine buffers (activations, KV, prefill scratch) before the expert pools: on Windows the
     // driver backs allocations beyond the resident budget with system memory, in order.
-    let mut engine = Inkling2Engine::new(cfg, dense_gpu, tide, s.max_ctx, kv_pool_pages, s.kv_v_q4).expect("create Inkling2Engine");
+    let mut engine = Inkling2Engine::new(cfg, dense_gpu, tide, s.max_ctx, kv_pool_pages, s.kv_v_q4)
+        .map_err(|e| format!("create Inkling2Engine: {e}"))?;
     if extra_lanes > 0 {
-        engine.add_lanes(extra_lanes, lane_ctx).expect("allocate lanes");
+        engine.add_lanes(extra_lanes, lane_ctx).map_err(|e| format!("allocate lanes: {e}"))?;
     }
     if let Some(d) = drafter {
-        engine.attach_drafter(d).expect("attach drafter");
+        engine.attach_drafter(d).map_err(|e| format!("attach drafter: {e}"))?;
     }
     let kv_fmt = if s.kv_v_q4 { "k8v4" } else { "fp8" };
     match engine.kv_pool_info() {
@@ -560,7 +754,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         None if extra_lanes > 0 => println!("[lanes] ({kv_fmt}) {} concurrent sequences (lane 0: {} ctx, lanes 1..: {} ctx)", lanes, s.max_ctx, lane_ctx),
         None => {}
     }
-    engine.preallocate_rows_buffers().expect("allocate rows buffers");
+    engine.preallocate_rows_buffers().map_err(|e| format!("allocate rows buffers: {e}"))?;
     // Re-measure now that every engine buffer exists (lanes, rows scratch, drafter): pools that
     // would push the process past the resident budget make Windows demote *some* allocation
     // (dense weights, KV, scratch) to system memory - shrink them before they are allocated.
@@ -574,18 +768,18 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
             let planned = nvfp4_slots * nvfp4_slab + mxfp8_slots * mxfp8_slab;
             if planned > left {
                 let (n4, m8) = resident_split(left);
-                engine.tide.resize_pools(n4, m8).expect("shrink expert pools");
+                engine.tide.resize_pools(n4, m8).map_err(|e| format!("shrink expert pools: {e}"))?;
                 println!("[pools] re-measured after engine buffers: {:.2} GiB left -> slots nvfp4 {} -> {}, mxfp8 {} -> {}",
                     left as f64 / (1u64 << 30) as f64, nvfp4_slots, n4, mxfp8_slots, m8);
             }
         }
     }
-    engine.tide.allocate_pools().expect("allocate expert pools");
+    engine.tide.allocate_pools().map_err(|e| format!("allocate expert pools: {e}"))?;
     backend.set_touch_on_alloc(false);
     // Measure instead of trusting the budget estimate: only the part of each pool that the OS
     // keeps in VRAM is used (Windows silently backs the excess with system memory).
     let (nvfp4_slots, mxfp8_slots) = if resident_fit || std::env::var_os("SMALLTIDE_POOL_CHECK").is_some() {
-        let (n4, m8, line) = engine.tide.fit_pools_to_resident().expect("pool residency check");
+        let (n4, m8, line) = engine.tide.fit_pools_to_resident().map_err(|e| format!("pool residency check: {e}"))?;
         println!("{line}");
         (n4, m8)
     } else {
@@ -676,8 +870,8 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         parse("SMALLTIDE_SWAP_HYSTERESIS", smalltide_tide::cache::SWAP_HYSTERESIS, "a factor >= 1").max(1.0);
     engine.tide.scheduler.async_hysteresis = parse("SMALLTIDE_ASYNC_HYSTERESIS", 1.10f64, "a factor >= 1");
     let preload_ops = engine.tide.scheduler.plan_pre_prefill(None);
-    engine.tide.execute_transfers(&preload_ops, true, false).expect("Mode 1 pre-prefill");
-    backend.sync_stream(engine.tide.copy_stream).expect("sync prefill DMA");
+    engine.tide.execute_transfers(&preload_ops, true, false).map_err(|e| format!("Mode 1 pre-prefill: {e}"))?;
+    backend.sync_stream(engine.tide.copy_stream).map_err(|e| format!("sync prefill DMA: {e}"))?;
 
     let gib = (1u64 << 30) as f64;
     if let Some((usage, resident)) = backend.resident_vram_info() {
@@ -695,7 +889,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
             }
         );
     }
-    let info = backend.device_info().expect("device_info ready");
+    let info = backend.device_info().map_err(|e| format!("device_info ready: {e}"))?;
     if have_priors {
         let sched = &engine.tide.scheduler;
         let p = &sched.priors_store.as_ref().unwrap().priors;
@@ -722,7 +916,7 @@ pub fn build_engine(s: &Settings, lanes: usize) -> Loaded {
         engine.tide.scheduler.cache.count_ram_resident(),
         s.rescue_policy,
     );
-    Loaded { engine, tok, backend, nvfp4_slots, mxfp8_slots }
+    Ok(Loaded { engine, tok, backend, nvfp4_slots, mxfp8_slots, lm_head_fmt: "FP8".to_string(), is_gguf: false })
 }
 
 fn cfg_for_log() -> Inkling2Config {

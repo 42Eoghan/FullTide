@@ -418,7 +418,7 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
                 let seg = [self.fc[t].seg(src, dst)];
                 b.gemv_multi_rows(&seg, m, s)?;
             } else {
-                b.gemm_fp8_rows(dst, src, self.fc[t].data, self.fc[t].row_scales, m, D, D, s)?;
+                self.fc[t].gemm_rows(b, dst, src, m, D, s)?;
             }
             if t > 0 {
                 b.vec_add(sc.ctx_c, sc.ctx_c, sc.ctx_tmp, m * D, s)?;
@@ -431,8 +431,8 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
                 let segs = [ly.k.seg(sc.ctx_c, sc.ctx_k), ly.v.seg(sc.ctx_c, sc.ctx_v)];
                 b.gemv_multi_rows(&segs, m, s)?;
             } else {
-                b.gemm_fp8_rows(sc.ctx_k, sc.ctx_c, ly.k.data, ly.k.row_scales, m, kvd, D, s)?;
-                b.gemm_fp8_rows(sc.ctx_v, sc.ctx_c, ly.v.data, ly.v.row_scales, m, kvd, D, s)?;
+                ly.k.gemm_rows(b, sc.ctx_k, sc.ctx_c, m, kvd, s)?;
+                ly.v.gemm_rows(b, sc.ctx_v, sc.ctx_c, m, kvd, s)?;
             }
             b.dspark_head_norm_rope(sc.ctx_k, ly.k_norm, HK, m, pos0, THETA, EPS, s)?;
             let pt = self.page_tables.as_ref().and_then(|v| v.get(l).copied());
@@ -785,7 +785,7 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
             if total_rows <= 64 {
                 b.gemv_multi_rows(&[seg(w, x, y)], total_rows, s)
             } else {
-                b.gemm_fp8_rows(y, x, w.data, w.row_scales, total_rows, w.n_rows, w.k_cols, s)
+                w.gemm_rows(b, y, x, total_rows, w.n_rows, s)
             }
         };
         let scale = 1.0 / (HD as f32).sqrt();
@@ -809,9 +809,9 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
             if total_rows <= 32 {
                 b.gemv_multi_rows(&[seg(&ly.q, xn_conv, q), seg(&ly.k, xn_conv, kb), seg(&ly.v, xn_conv, vb)], total_rows, s)?;
             } else {
-                b.gemm_fp8_rows(q, xn_conv, ly.q.data, ly.q.row_scales, total_rows, ly.q.n_rows, ly.q.k_cols, s)?;
-                b.gemm_fp8_rows(kb, xn_conv, ly.k.data, ly.k.row_scales, total_rows, ly.k.n_rows, ly.k.k_cols, s)?;
-                b.gemm_fp8_rows(vb, xn_conv, ly.v.data, ly.v.row_scales, total_rows, ly.v.n_rows, ly.v.k_cols, s)?;
+                ly.q.gemm_rows(b, q, xn_conv, total_rows, ly.q.n_rows, s)?;
+                ly.k.gemm_rows(b, kb, xn_conv, total_rows, ly.k.n_rows, s)?;
+                ly.v.gemm_rows(b, vb, xn_conv, total_rows, ly.v.n_rows, s)?;
             }
             // 3. Per-lane QK norm + RoPE + context attention (each lane has its own pos & page table!)
             for (i, req) in reqs.iter().enumerate() {
@@ -867,8 +867,8 @@ impl<B: ComputeBackend> DFlash2Drafter<B> {
             if total_rows <= 32 {
                 b.gemv_multi_rows(&[seg(&ly.gate, xn_conv, g), seg(&ly.up, xn_conv, u_buf)], total_rows, s)?;
             } else {
-                b.gemm_fp8_rows(g, xn_conv, ly.gate.data, ly.gate.row_scales, total_rows, ly.gate.n_rows, ly.gate.k_cols, s)?;
-                b.gemm_fp8_rows(u_buf, xn_conv, ly.up.data, ly.up.row_scales, total_rows, ly.up.n_rows, ly.up.k_cols, s)?;
+                ly.gate.gemm_rows(b, g, xn_conv, total_rows, ly.gate.n_rows, s)?;
+                ly.up.gemm_rows(b, u_buf, xn_conv, total_rows, ly.up.n_rows, s)?;
             }
             b.silu_mul(g, g, u_buf, total_rows * FF, s)?;
             mm(tmp, g, &ly.down)?;

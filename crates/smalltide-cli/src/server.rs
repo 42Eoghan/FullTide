@@ -20,13 +20,112 @@ use smalltide_io::tokenizer::Utf8Stream;
 use smalltide_model_inkling2::engine::{Inkling2Engine, SamplingParams, SeqSnapshot};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SERVED_MODEL_NAME: &str = "inkling-2-mini";
+
+/// Adapter for `@expert-map`'s `smalltide_model_inkling2::engine::mark_expert_map_polled()`.
+/// After merging `#expert-map`, swap this body to:
+/// `smalltide_model_inkling2::engine::mark_expert_map_polled();`
+#[inline]
+fn notify_expert_map_polled() {
+    smalltide_model_inkling2::engine::mark_expert_map_polled();
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelInfo {
+    pub source: String,
+    pub gguf_path: Option<String>,
+    pub dflash2_dir: Option<String>,
+    pub max_ctx: usize,
+    pub kv_fmt: String,
+    pub spec: bool,
+    pub drafter: Option<String>,
+    pub lm_head: String,
+    pub experts_resident: usize,
+    pub kv_vram_gib: f64,
+    pub vram_free_gib: Option<f64>,
+    pub vram_total_gib: Option<f64>,
+    pub load_secs: f64,
+    pub reasoning_effort: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ServerLifecycle {
+    Standby,
+    Loading {
+        gguf_path: String,
+        dflash2_dir: Option<String>,
+        max_ctx: usize,
+        kv_fmt: String,
+        spec: bool,
+    },
+    Ready {
+        model_info: ModelInfo,
+    },
+    Error(String),
+}
+
+pub struct SharedServerState {
+    pub lifecycle: Mutex<ServerLifecycle>,
+    pub hardware: Mutex<crate::webui::HardwareInfo>,
+    pub reasoning_effort: RwLock<Option<String>>,
+    pub host: String,
+    pub port: u16,
+}
+
+impl SharedServerState {
+    fn status_json(&self) -> Value {
+        let lc = self.lifecycle.lock().unwrap().clone();
+        let hw = self.hardware.lock().unwrap().clone();
+        let (state, loading, ready, error) = match lc {
+            ServerLifecycle::Standby => ("standby", Value::Null, Value::Null, Value::Null),
+            ServerLifecycle::Loading {
+                gguf_path,
+                dflash2_dir,
+                max_ctx,
+                kv_fmt,
+                spec,
+            } => (
+                "loading",
+                json!({
+                    "gguf_path": gguf_path,
+                    "dflash2_dir": dflash2_dir,
+                    "max_ctx": max_ctx,
+                    "kv_fmt": kv_fmt,
+                    "spec": spec,
+                }),
+                Value::Null,
+                Value::Null,
+            ),
+            ServerLifecycle::Ready { model_info } => (
+                "ready",
+                Value::Null,
+                serde_json::to_value(model_info).unwrap_or(Value::Null),
+                Value::Null,
+            ),
+            ServerLifecycle::Error(msg) => ("error", Value::Null, Value::Null, Value::String(msg)),
+        };
+        json!({
+            "state": state,
+            "model": SERVED_MODEL_NAME,
+            "loading": loading,
+            "ready": ready,
+            "error": error,
+            "server": {
+                "host": self.host,
+                "port": self.port,
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+            "hardware": hw,
+        })
+    }
+}
 
 const TOK_MESSAGE_USER: u32 = 200_000;
 const TOK_EOS: u32 = 200_006;
@@ -167,6 +266,14 @@ enum EngineCommand {
         async_hysteresis: Option<f64>,
         reply_tx: Sender<Value>,
     },
+    Load {
+        settings: crate::settings::Settings,
+        reasoning_effort: Option<String>,
+        reply_tx: Sender<Result<ModelInfo, String>>,
+    },
+    Unload {
+        reply_tx: Sender<Value>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -181,6 +288,8 @@ struct ChatCompletionReq {
     top_p: Option<f32>,
     #[serde(default)]
     top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
     #[serde(default)]
     repetition_penalty: Option<f32>,
     /// llama.cpp-style: `false` bypasses the prompt prefix cache for this request.
@@ -206,6 +315,8 @@ struct CompletionReq {
     top_p: Option<f32>,
     #[serde(default)]
     top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
     #[serde(default)]
     repetition_penalty: Option<f32>,
     /// llama.cpp-style: `false` bypasses the prompt prefix cache for this request.
@@ -257,9 +368,79 @@ fn parse_stop_strings(v: &Option<Value>) -> Vec<String> {
     }
 }
 
-/// Renders a chat request (messages, tools, tool_choice, reasoning_effort) with the exact
-/// chat template. Returns the prompt and the forced tool name, if `tool_choice` names one.
-fn render_chat_request(body: &OJson) -> Result<(String, Option<String>, bool, Vec<OJson>), String> {
+fn default_reasoning_effort() -> Option<OJson> {
+    let raw = std::env::var("SMALLTIDE_REASONING_EFFORT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        Some(OJson::Float(n))
+    } else {
+        Some(OJson::Str(trimmed.to_string()))
+    }
+}
+
+fn env_truthy(key: &str, default: bool) -> bool {
+    match std::env::var(key) {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                default
+            } else if t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("yes") {
+                true
+            } else if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("no") {
+                false
+            } else {
+                default
+            }
+        }
+        Err(_) => default,
+    }
+}
+
+fn reasoning_effort_override() -> bool {
+    env_truthy("SMALLTIDE_REASONING_EFFORT_OVERRIDE", false)
+}
+
+fn reasoning_preserve_enabled() -> bool {
+    env_truthy("SMALLTIDE_REASONING_PRESERVE", true)
+}
+
+fn env_f32(key: &str, default: f32) -> f32 {
+    std::env::var(key).ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(default)
+}
+
+fn env_usize_opt(key: &str, default: usize) -> usize {
+    std::env::var(key).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
+}
+
+fn default_temperature() -> f32 {
+    env_f32("SMALLTIDE_DEFAULT_TEMP", 0.8)
+}
+
+fn default_top_p() -> f32 {
+    env_f32("SMALLTIDE_DEFAULT_TOP_P", 0.95)
+}
+
+fn default_top_k() -> usize {
+    env_usize_opt("SMALLTIDE_DEFAULT_TOP_K", 40)
+}
+
+fn default_min_p() -> f32 {
+    env_f32("SMALLTIDE_DEFAULT_MIN_P", 0.05)
+}
+
+fn default_repetition_penalty() -> f32 {
+    env_f32("SMALLTIDE_DEFAULT_REPETITION_PENALTY", 1.0)
+}
+
+fn render_chat_request_with(
+    body: &OJson,
+    default_effort: Option<&OJson>,
+    override_effort: bool,
+    preserve_reasoning: bool,
+) -> Result<(String, Option<String>, bool, Vec<OJson>), String> {
     let messages = match body.get("messages") {
         Some(OJson::Arr(m)) if !m.is_empty() => m.clone(),
         _ => return Err("`messages` must be a non-empty list".into()),
@@ -293,7 +474,13 @@ fn render_chat_request(body: &OJson) -> Result<(String, Option<String>, bool, Ve
             forced = Some(name.to_string());
         }
     }
-    let r = chat_format::render_chat(&messages, use_tools, body.get("reasoning_effort"))?;
+    let req_effort = body.get("reasoning_effort").filter(|v| !matches!(v, OJson::Null));
+    let effort = if override_effort {
+        default_effort.or(req_effort)
+    } else {
+        req_effort.or(default_effort)
+    };
+    let r = chat_format::render_chat_with_options(&messages, use_tools, effort, preserve_reasoning)?;
     let images = r.images;
     let mut prompt = r.prompt;
     if let Some(n) = &forced {
@@ -301,6 +488,26 @@ fn render_chat_request(body: &OJson) -> Result<(String, Option<String>, bool, Ve
     }
     let single = forced.is_some() || matches!(body.get("parallel_tool_calls"), Some(OJson::Bool(false)));
     Ok((prompt, forced, single, images))
+}
+
+/// Renders a chat request (messages, tools, tool_choice, reasoning_effort) with the exact
+/// chat template. Returns the prompt and the forced tool name, if `tool_choice` names one.
+fn render_chat_request(body: &OJson, shared: &SharedServerState) -> Result<(String, Option<String>, bool, Vec<OJson>), String> {
+    let runtime_effort = shared.reasoning_effort.read().unwrap().as_ref().map(|s| {
+        let t = s.trim();
+        if let Ok(n) = t.parse::<f64>() {
+            OJson::Float(n)
+        } else {
+            OJson::Str(t.to_string())
+        }
+    });
+    let env_effort = runtime_effort.or_else(default_reasoning_effort);
+    render_chat_request_with(
+        body,
+        env_effort.as_ref(),
+        reasoning_effort_override(),
+        reasoning_preserve_enabled(),
+    )
 }
 
 /// The image token a placeholder is (`chat_format::IMAGE_PLACEHOLDER`).
@@ -399,31 +606,92 @@ fn expand_images(ids: Vec<u32>, images: &[crate::image::Prepared]) -> Result<(Ve
 }
 
 pub fn run_serve(args: &[String]) {
-    if let Some(flag) = args.first() {
-        crate::reject_config_flag(flag);
+    let mut open_ui = env_truthy("FULLTIDE_OPEN_UI", false);
+    for flag in args {
+        if flag == "--open" {
+            open_ui = true;
+        } else {
+            crate::reject_config_flag(flag);
+        }
     }
     let s = crate::settings::Settings::from_env();
     let (host, port) = (s.host.clone(), s.port);
-    println!("=== SmallTide OpenAI API Server (model: {SERVED_MODEL_NAME}) ===");
+    println!("=== FullTide Web UI & OpenAI API Server (based on SmallTide MIT, model: {SERVED_MODEL_NAME}) ===");
     // The port first: a second server stops here, before it loads a second copy of the model
     // next to the running one (two copies overfill the card and the RAM within seconds).
     let bind_addr = format!("{host}:{port}");
     let listener = match TcpListener::bind(&bind_addr) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[fatal] cannot listen on {bind_addr}: {e} - is another smalltide server already running?");
+            eprintln!("[fatal] cannot listen on {bind_addr}: {e} - is another FullTide server already running?");
             std::process::exit(1);
         }
     };
-    println!("Loading tokenizer, FP8 dense weights, and expert pools from {} ...", s.model_dir.display());
-    let crate::settings::Loaded { engine, tok, .. } = crate::settings::build_engine(&s, s.lanes);
-    let tok = Arc::new(tok);
+
+    let hw = crate::webui::HardwareInfo::probe();
+    let init_effort = std::env::var("SMALLTIDE_REASONING_EFFORT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let shared = Arc::new(SharedServerState {
+        lifecycle: Mutex::new(ServerLifecycle::Standby),
+        hardware: Mutex::new(hw),
+        reasoning_effort: RwLock::new(init_effort),
+        host: host.clone(),
+        port,
+    });
+
+    let has_model = s.has_startup_model();
+    let initial_loaded = if has_model && !open_ui {
+        let src_disp = s.gguf_path.as_ref().unwrap_or(&s.model_dir);
+        println!("Loading tokenizer, dense weights, and expert pools from {} ...", src_disp.display());
+        let t0 = Instant::now();
+        match crate::settings::try_build_engine(&s, s.lanes) {
+            Ok(loaded) => Some((loaded, s.clone(), t0.elapsed().as_secs_f64())),
+            Err(e) => {
+                eprintln!("[standby] startup model load failed ({e}); starting Web UI in standby/error mode");
+                *shared.lifecycle.lock().unwrap() = ServerLifecycle::Error(e);
+                None
+            }
+        }
+    } else {
+        if !has_model {
+            if let Some(gp) = &s.gguf_path {
+                println!("[standby] configured SMALLTIDE_GGUF not found: '{}'; starting Web UI in standby mode", gp.display());
+            } else {
+                println!("[standby] no .env / model found; starting Web UI in standby mode on http://127.0.0.1:{port}/");
+            }
+        }
+        None
+    };
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
-    let tok_worker = tok.clone();
-    thread::spawn(move || engine_worker_loop(engine, tok_worker, cmd_rx));
+    let shared_worker = shared.clone();
+    thread::spawn(move || engine_worker_loop(initial_loaded, shared_worker, cmd_rx));
+
+    if has_model && open_ui {
+        let (tx, _rx) = mpsc::channel();
+        let _ = cmd_tx.send(EngineCommand::Load {
+            settings: s.clone(),
+            reasoning_effort: None,
+            reply_tx: tx,
+        });
+    }
 
     println!("Listening on http://{bind_addr}");
+    println!(
+        "[chat] reasoning_effort={} (override={}) | reasoning_preserve={} | sampling temp={} top_p={} top_k={} min_p={} rep={}",
+        std::env::var("SMALLTIDE_REASONING_EFFORT").unwrap_or_else(|_| "0.9 (default)".into()),
+        reasoning_effort_override(),
+        reasoning_preserve_enabled(),
+        default_temperature(),
+        default_top_p(),
+        default_top_k(),
+        default_min_p(),
+        default_repetition_penalty()
+    );
+    println!("  GET  http://127.0.0.1:{port}/              (FullTide Web UI)");
     println!("  GET  http://127.0.0.1:{port}/expert-map");
     println!("  GET  http://127.0.0.1:{port}/health");
     println!("  GET  http://127.0.0.1:{port}/v1/models");
@@ -432,11 +700,18 @@ pub fn run_serve(args: &[String]) {
     println!("  GET  http://127.0.0.1:{port}/v1/tide/stats");
     println!("  POST http://127.0.0.1:{port}/v1/tide/config");
 
+    if open_ui {
+        let ui_url = format!("http://127.0.0.1:{port}/");
+        println!("[ui] opening {ui_url} in browser...");
+        crate::webui::open_browser(&ui_url);
+    }
+
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
                 let tx = cmd_tx.clone();
-                thread::spawn(move || handle_client(stream, tx));
+                let sh = shared.clone();
+                thread::spawn(move || handle_client(stream, tx, sh));
             }
             Err(e) => eprintln!("[HTTP accept error] {e}"),
         }
@@ -739,7 +1014,7 @@ fn finish_req(
         pc.set_demand(&req.prompt_key, &demand);
         lane_demand[lane] = Some(demand);
     }
-    let hit = engine.telemetry().total_vram_hit_rate();
+    let hit = if engine.gguf_experts.is_some() { 1.0 } else { engine.telemetry().total_vram_hit_rate() };
     let tel = engine.telemetry();
     let (dw, ds) = (tel.routed_weight_total - req.log_w0.0, tel.routed_weight_skipped - req.log_w0.1);
     let (dr, dm, dd) = (
@@ -824,38 +1099,74 @@ fn finish_req(
     (tps, probe)
 }
 
-/// Engine worker: owns the engine and serves up to `engine.num_lanes()` requests at once.
-///
-/// Each round: drain commands (blocking only when idle), admit at most one queued request into
-/// a free lane (its prefill runs while the other lanes wait), then advance every active lane by
-/// one token. Lanes are independent sequences (own KV caches and short-conv state); the prefix
-/// cache's snapshots are shared by all lanes.
-fn engine_worker_loop(
-    mut engine: Inkling2Engine<HipBackend>,
+struct LoadedWorkerState {
+    engine: Inkling2Engine<HipBackend>,
     tok: Arc<BpeTokenizer>,
-    cmd_rx: Receiver<EngineCommand>,
-) {
-    // The fault report reads the engine through a raw pointer: on this thread only, between
-    // engine calls, and `engine` stays in this frame until the thread ends.
-    let engine_ptr: *const Inkling2Engine<HipBackend> = std::ptr::addr_of!(engine);
-    FAULT_REPORT.with(|f| *f.borrow_mut() = Some(Box::new(move || unsafe { (*engine_ptr).rescue_state_report() })));
+    n_lanes: usize,
+    pc: PrefixCache<SeqSnapshot>,
+    vision: Option<smalltide_model_inkling2::vision::VisionTower>,
+    active: Vec<Option<ActiveReq>>,
+    lane_demand: Vec<Option<Vec<f32>>>,
+    last_decode_tok_s: f64,
+    last_req_probe: Option<Value>,
+    last_prefill_tok_s: f64,
+    last_prefill_info: Option<(usize, f64, f64)>,
+    max_lane_ctx: usize,
+    batch_decode: bool,
+    fixed_spec_width: Option<usize>,
+    drafter_pos: Vec<Option<usize>>,
+    drafter_per_lane: bool,
+    spec_resync_tokens: usize,
+    spec_pred_ema: f64,
+    spec_obs_ema: f64,
+    spec_draft_ema: f64,
+    spec_vbase_ema: f64,
+    batch_spec: bool,
+    batch_spec_rr: usize,
+    idle_shrink_secs: u64,
+    idle_since: Option<Instant>,
+    lane_cacheable: Vec<bool>,
+    lane_last_used: Vec<u64>,
+    lane_use_tick: u64,
+    model_info: ModelInfo,
+}
+
+fn init_loaded_worker_state(
+    loaded: crate::settings::Loaded,
+    s: &crate::settings::Settings,
+    load_secs: f64,
+    shared: &SharedServerState,
+) -> Box<LoadedWorkerState> {
+    let crate::settings::Loaded {
+        engine,
+        tok,
+        backend,
+        nvfp4_slots,
+        mxfp8_slots,
+        lm_head_fmt,
+        is_gguf,
+    } = loaded;
+    let tok = Arc::new(tok);
     let n_lanes = engine.num_lanes();
     let env_usize = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(d);
-    let mut pc: PrefixCache<SeqSnapshot> = PrefixCache::new(
+    let pc: PrefixCache<SeqSnapshot> = PrefixCache::new(
         n_lanes,
         env_usize("SMALLTIDE_PREFIX_SNAPSHOTS", 12),
         env_usize("SMALLTIDE_PREFIX_TOKENS", 65_536),
     );
-    // Image input: the vision tower's tensors are located in the checkpoint now and read only
-    // while an image is encoded (nothing of it stays in RAM or VRAM).
-    let vision: Option<smalltide_model_inkling2::vision::VisionTower> = vision_enabled()
+    let vision: Option<smalltide_model_inkling2::vision::VisionTower> = (!is_gguf && vision_enabled())
         .then(|| {
-            let dir = std::path::PathBuf::from(std::env::var("SMALLTIDE_MODEL_DIR").unwrap_or_else(|_| "models/Inkling-2-Mini".into()));
-            smalltide_model_inkling2::vision::VisionTower::open(&dir.join("model-00001-of-00001.safetensors"), engine.cfg.hidden_size)
+            smalltide_model_inkling2::vision::VisionTower::open(
+                &s.model_dir.join("model-00001-of-00001.safetensors"),
+                engine.cfg.hidden_size,
+            )
         })
         .and_then(|r| match r {
             Ok(t) => {
-                println!("[vision] image input on: up to {} tokens an image (one a 40 x 40 px cell), the tower streamed from the checkpoint per image", vision_max_tokens());
+                println!(
+                    "[vision] image input on: up to {} tokens an image (one a 40 x 40 px cell), the tower streamed from the checkpoint per image",
+                    vision_max_tokens()
+                );
                 Some(t)
             }
             Err(e) => {
@@ -863,62 +1174,142 @@ fn engine_worker_loop(
                 None
             }
         });
-    let mut active: Vec<Option<ActiveReq>> = (0..n_lanes).map(|_| None).collect();
-    let mut lane_demand: Vec<Option<Vec<f32>>> = vec![None; n_lanes];
-    let mut queue: std::collections::VecDeque<EngineCommand> = std::collections::VecDeque::new();
-    let mut last_decode_tok_s: f64 = 0.0;
-    let mut last_req_probe: Option<serde_json::Value> = None;
-    let mut last_prefill_tok_s: f64 = 0.0;
-    let mut last_prefill_info: Option<(usize, f64, f64)> = None;
+
     let max_lane_ctx = (0..n_lanes).map(|l| engine.lane_max_seq(l)).max().unwrap_or(0);
     let batch_decode = std::env::var("SMALLTIDE_BATCH_DECODE").map(|v| v != "0").unwrap_or(true);
     let fixed_spec_width = std::env::var("SMALLTIDE_SPEC_WIDTH")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|w| w.clamp(2, 8));
-    // Tracks which `(lane, committed_pos)` currently matches the single DSpark drafter's KV cache.
-    // Per lane: the position up to which the drafter holds that lane's sequence (`None`: it does
-    // not, the lane decodes a token at a time until it is brought back in step). With the paged
-    // KV pool every lane has its own drafter context; without it there is one, and giving it to
-    // a lane takes it from the others.
-    let mut drafter_pos: Vec<Option<usize>> = vec![None; n_lanes];
+    let drafter_pos = vec![None; n_lanes];
     let drafter_per_lane = engine.drafter_per_lane();
-    let set_drafter = |v: &mut Vec<Option<usize>>, lane: usize, pos: Option<usize>| {
-        if !drafter_per_lane {
-            v.iter_mut().for_each(|x| *x = None);
-        }
-        v[lane] = pos;
-    };
-    // Most prompt tokens read again to bring the drafter back in step with a conversation (0: never).
     let spec_resync_tokens: usize = std::env::var("SMALLTIDE_SPEC_RESYNC_TOKENS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16_384);
-    let mut spec_pred_ema = 3.0f64;
-    let mut spec_obs_ema = 2.0f64;
-    let mut spec_draft_ema = 3.0f64;
-    let mut spec_vbase_ema = 16.0f64;
     let batch_spec = std::env::var("SMALLTIDE_BATCH_SPEC").map(|v| v != "0").unwrap_or(true);
-    let mut batch_spec_rr: usize = 0;
-    // Idle-only elastic KV shrink: when the engine has been completely idle for this many seconds
-    // while the elastic KV pool is expanded above its baseline, snapshot any blocking lanes into
-    // the RAM prefix cache first, release their VRAM pages, and shrink the KV pool back so borrowed
-    // NVFP4 expert slots return to VRAM. 0 disables automatic idle shrinking.
     let idle_shrink_secs: u64 = std::env::var("SMALLTIDE_KV_IDLE_SHRINK_SECS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(300);
-    let mut idle_since: Option<Instant> = None;
-    let mut lane_cacheable: Vec<bool> = vec![true; n_lanes];
-    let mut lane_last_used: Vec<u64> = vec![0; n_lanes];
-    let mut lane_use_tick: u64 = 0;
+
+    let gib = (1u64 << 30) as f64;
+    let dev_info = backend.device_info().ok();
+    let experts_resident = if let Some(g) = &engine.gguf_experts {
+        g.total_experts
+    } else {
+        let (p, c, d) = engine.tide.scheduler.cache.count_vram_resident();
+        let _ = (nvfp4_slots, mxfp8_slots);
+        p + c + d
+    };
+    let effort = shared
+        .reasoning_effort
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| "medium".into());
+    let model_info = ModelInfo {
+        source: if is_gguf { "gguf".into() } else { "stide".into() },
+        gguf_path: s.gguf_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        dflash2_dir: s.dflash2_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        max_ctx: s.max_ctx,
+        kv_fmt: if s.kv_v_q4 { "k8v4".into() } else { "fp8".into() },
+        spec: s.spec,
+        drafter: engine.drafter.as_ref().map(|d| d.kind_name().to_string()),
+        lm_head: lm_head_fmt,
+        experts_resident,
+        kv_vram_gib: engine.kv_vram_bytes() as f64 / gib,
+        vram_free_gib: dev_info.as_ref().map(|d| d.free_vram_bytes as f64 / gib),
+        vram_total_gib: dev_info.as_ref().map(|d| d.total_vram_bytes as f64 / gib),
+        load_secs,
+        reasoning_effort: effort,
+    };
+
+    let boxed = Box::new(LoadedWorkerState {
+        engine,
+        tok,
+        n_lanes,
+        pc,
+        vision,
+        active: (0..n_lanes).map(|_| None).collect(),
+        lane_demand: vec![None; n_lanes],
+        last_decode_tok_s: 0.0,
+        last_req_probe: None,
+        last_prefill_tok_s: 0.0,
+        last_prefill_info: None,
+        max_lane_ctx,
+        batch_decode,
+        fixed_spec_width,
+        drafter_pos,
+        drafter_per_lane,
+        spec_resync_tokens,
+        spec_pred_ema: 3.0,
+        spec_obs_ema: 2.0,
+        spec_draft_ema: 3.0,
+        spec_vbase_ema: 16.0,
+        batch_spec,
+        batch_spec_rr: 0,
+        idle_shrink_secs,
+        idle_since: None,
+        lane_cacheable: vec![true; n_lanes],
+        lane_last_used: vec![0; n_lanes],
+        lane_use_tick: 0,
+        model_info,
+    });
+    let engine_ptr: *const Inkling2Engine<HipBackend> = std::ptr::addr_of!(boxed.engine);
+    FAULT_REPORT.with(|f| *f.borrow_mut() = Some(Box::new(move || unsafe { (*engine_ptr).rescue_state_report() })));
+    boxed
+}
+
+fn drop_loaded_worker_state(
+    loaded: &mut Option<Box<LoadedWorkerState>>,
+    queue: &mut std::collections::VecDeque<EngineCommand>,
+    shared: &SharedServerState,
+) {
+    while let Some(cmd) = queue.pop_front() {
+        if let EngineCommand::Generate { event_tx, .. } = cmd {
+            let _ = event_tx.send(StreamEvent::Error("engine unloaded/reloaded".into()));
+        }
+    }
+    if let Some(mut st) = loaded.take() {
+        for slot in st.active.iter_mut() {
+            if let Some(req) = slot.take() {
+                let _ = req.event_tx.send(StreamEvent::Error("engine unloaded/reloaded".into()));
+            }
+        }
+        FAULT_REPORT.with(|f| *f.borrow_mut() = None);
+        drop(st);
+    }
+    *shared.hardware.lock().unwrap() = crate::webui::HardwareInfo::probe();
+}
+
+/// Engine worker: manages `Option<Box<LoadedWorkerState>>` (Standby / Loading / Ready / Error)
+/// and serves up to `engine.num_lanes()` concurrent requests when loaded.
+fn engine_worker_loop(
+    initial_loaded: Option<(crate::settings::Loaded, crate::settings::Settings, f64)>,
+    shared: Arc<SharedServerState>,
+    cmd_rx: Receiver<EngineCommand>,
+) {
+    let mut loaded: Option<Box<LoadedWorkerState>> = initial_loaded.map(|(l, s, dt)| {
+        let st = init_loaded_worker_state(l, &s, dt, &shared);
+        *shared.lifecycle.lock().unwrap() = ServerLifecycle::Ready {
+            model_info: st.model_info.clone(),
+        };
+        st
+    });
+    let mut queue: std::collections::VecDeque<EngineCommand> = std::collections::VecDeque::new();
 
     loop {
         // 1. Commands: block only when there is nothing to do.
-        let idle = queue.is_empty() && active.iter().all(|a| a.is_none());
+        let idle = match loaded.as_ref() {
+            None => queue.is_empty(),
+            Some(st) => queue.is_empty() && st.active.iter().all(|a| a.is_none()),
+        };
         let mut cmds = Vec::new();
         if !idle {
-            idle_since = None;
-        } else if idle_shrink_secs > 0 && engine.kv_is_expanded() {
-            let since = *idle_since.get_or_insert_with(Instant::now);
-            let wait = Duration::from_secs(idle_shrink_secs).saturating_sub(since.elapsed());
+            if let Some(st) = loaded.as_mut() {
+                st.idle_since = None;
+            }
+        } else if let Some(st) = loaded.as_mut().filter(|st| st.idle_shrink_secs > 0 && st.engine.kv_is_expanded()) {
+            let since = *st.idle_since.get_or_insert_with(Instant::now);
+            let wait = Duration::from_secs(st.idle_shrink_secs).saturating_sub(since.elapsed());
             let timed_out = if wait.is_zero() {
                 true
             } else {
@@ -935,60 +1326,60 @@ fn engine_worker_loop(
                 while let Ok(c) = cmd_rx.try_recv() {
                     cmds.push(c);
                 }
-                let has_work = cmds.iter().any(|c| matches!(c, EngineCommand::Generate { .. }));
+                let has_work = cmds.iter().any(|c| matches!(c, EngineCommand::Generate { .. } | EngineCommand::Load { .. } | EngineCommand::Unload { .. }));
                 if !has_work {
-                    let mut blocking = engine.kv_lanes_blocking_shrink();
-                    // Snapshot oldest-used lanes first so the most recent conversation survives
-                    // if the RAM prefix cache evicts to stay within its token/snapshot budget.
-                    blocking.sort_by_key(|&l| lane_last_used[l]);
+                    let mut blocking = st.engine.kv_lanes_blocking_shrink();
+                    blocking.sort_by_key(|&l| st.lane_last_used[l]);
                     let mut released_any = false;
                     for l in blocking {
-                        let pos = pc.live[l].len();
-                        let mut saved_or_ok = pos <= 1 || !lane_cacheable[l] || pc.has_snapshot_of(&pc.live[l]);
+                        let pos = st.pc.live[l].len();
+                        let mut saved_or_ok = pos <= 1 || !st.lane_cacheable[l] || st.pc.has_snapshot_of(&st.pc.live[l]);
                         if !saved_or_ok {
-                            engine.select_lane(l);
-                            let coherent = drafter_pos[l] == Some(pos);
-                            let mut slot = pc.take_payload(pos);
-                            let _ = engine.free_snapshots(pc.drain_pool());
-                            match engine.snapshot_state_opt(pos, &mut slot, coherent) {
+                            st.engine.select_lane(l);
+                            let coherent = st.drafter_pos[l] == Some(pos);
+                            let mut slot = st.pc.take_payload(pos);
+                            let _ = st.engine.free_snapshots(st.pc.drain_pool());
+                            match st.engine.snapshot_state_opt(pos, &mut slot, coherent) {
                                 Ok(()) => {
-                                    let toks = pc.live[l].clone();
-                                    pc.insert_as(l, pos, slot.unwrap(), crate::prefix_cache::SnapKind::Turn);
-                                    if let Some(ref d) = lane_demand[l] {
-                                        pc.set_demand(&toks, d);
+                                    let toks = st.pc.live[l].clone();
+                                    st.pc.insert_as(l, pos, slot.unwrap(), crate::prefix_cache::SnapKind::Turn);
+                                    if let Some(ref d) = st.lane_demand[l] {
+                                        st.pc.set_demand(&toks, d);
                                     }
-                                    let _ = engine.free_snapshots(pc.drain_pool());
+                                    let _ = st.engine.free_snapshots(st.pc.drain_pool());
                                     println!("[kv-elastic] idle shrink: offloaded lane {l} ({pos} tokens) to RAM prefix cache");
                                     saved_or_ok = true;
                                 }
                                 Err(e) => {
                                     if let Some(sn) = slot {
-                                        let _ = engine.free_snapshot(sn);
+                                        let _ = st.engine.free_snapshot(sn);
                                     }
                                     eprintln!("[kv-elastic] idle shrink: snapshot of lane {l} ({pos} tokens) failed: {e}");
                                 }
                             }
                         }
                         if saved_or_ok {
-                            let _ = engine.kv_release(l, 0);
-                            pc.invalidate(l);
-                            drafter_pos[l] = None;
+                            let _ = st.engine.kv_release(l, 0);
+                            st.pc.invalidate(l);
+                            st.drafter_pos[l] = None;
                             released_any = true;
                         }
                     }
-                    if released_any || engine.kv_lanes_blocking_shrink().is_empty() {
-                        if let Err(e) = engine.maybe_shrink_kv_pool() {
+                    if released_any || st.engine.kv_lanes_blocking_shrink().is_empty() {
+                        if let Err(e) = st.engine.maybe_shrink_kv_pool() {
                             eprintln!("[kv-elastic] idle shrink failed: {e}");
                         }
                     }
-                    idle_since = Some(Instant::now());
+                    st.idle_since = Some(Instant::now());
                     if cmds.is_empty() {
                         continue;
                     }
                 }
             }
         } else {
-            idle_since = None;
+            if let Some(st) = loaded.as_mut() {
+                st.idle_since = None;
+            }
             match cmd_rx.recv() {
                 Ok(c) => cmds.push(c),
                 Err(_) => return,
@@ -999,19 +1390,94 @@ fn engine_worker_loop(
         }
         for cmd in cmds {
             match cmd {
+                EngineCommand::Load { settings, reasoning_effort, reply_tx } => {
+                    // Drop the existing LoadedEngine completely first, freeing 100% of VRAM.
+                    drop_loaded_worker_state(&mut loaded, &mut queue, &shared);
+                    if let Some(eff) = reasoning_effort.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                        *shared.reasoning_effort.write().unwrap() = Some(eff);
+                    }
+                    let gguf_disp = settings
+                        .gguf_path
+                        .as_ref()
+                        .unwrap_or(&settings.model_dir)
+                        .to_string_lossy()
+                        .into_owned();
+                    *shared.lifecycle.lock().unwrap() = ServerLifecycle::Loading {
+                        gguf_path: gguf_disp,
+                        dflash2_dir: settings.dflash2_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        max_ctx: settings.max_ctx,
+                        kv_fmt: if settings.kv_v_q4 { "k8v4".into() } else { "fp8".into() },
+                        spec: settings.spec,
+                    };
+                    let t0 = Instant::now();
+                    match crate::settings::try_build_engine(&settings, settings.lanes) {
+                        Ok(l) => {
+                            let st = init_loaded_worker_state(l, &settings, t0.elapsed().as_secs_f64(), &shared);
+                            let info = st.model_info.clone();
+                            *shared.lifecycle.lock().unwrap() = ServerLifecycle::Ready { model_info: info.clone() };
+                            *shared.hardware.lock().unwrap() = crate::webui::HardwareInfo::probe();
+                            loaded = Some(st);
+                            let _ = reply_tx.send(Ok(info));
+                        }
+                        Err(err) => {
+                            eprintln!("[load-error] {err}");
+                            *shared.lifecycle.lock().unwrap() = ServerLifecycle::Error(err.clone());
+                            let _ = reply_tx.send(Err(err));
+                        }
+                    }
+                }
+                EngineCommand::Unload { reply_tx } => {
+                    drop_loaded_worker_state(&mut loaded, &mut queue, &shared);
+                    *shared.lifecycle.lock().unwrap() = ServerLifecycle::Standby;
+                    println!("[standby] model unloaded; VRAM freed");
+                    let _ = reply_tx.send(json!({ "ok": true, "state": "standby" }));
+                }
                 EngineCommand::ExpertMap { ask, with_text, reply_tx } => {
-                    let busy = !queue.is_empty() || active.iter().any(|a| a.is_some());
-                    let m = engine.expert_map(busy, ask.since);
-                    let text = |id: u32| tok.decode(&[id]);
+                    let Some(st) = loaded.as_ref() else {
+                        let _ = reply_tx.send(json!({"error": "engine is in standby", "state": "standby"}));
+                        continue;
+                    };
+                    let busy = !queue.is_empty() || st.active.iter().any(|a| a.is_some());
+                    let m = st.engine.expert_map(busy, ask.since);
+                    let text = |id: u32| st.tok.decode(&[id]);
                     let mut v = crate::expert_map::json(&m, SERVED_MODEL_NAME, "inkling2", &ask, with_text.then_some(&text as &dyn Fn(u32) -> String));
-                    if let Some((toks, tps, pure_tps)) = last_prefill_info {
+                    if let Some((toks, tps, pure_tps)) = st.last_prefill_info {
                         v["prefill"] = json!({ "tokens": toks, "tok_s": tps, "pure_tok_s": pure_tps });
                     }
                     let _ = reply_tx.send(v);
                 }
                 EngineCommand::GetStats { reply_tx } => {
+                    let Some(st) = loaded.as_ref() else {
+                        let _ = reply_tx.send(json!({
+                            "model": SERVED_MODEL_NAME,
+                            "state": "standby",
+                            "ready": false,
+                            "vram_hit_rate_pct": 0.0,
+                            "experts_vram_resident": { "prelude": 0, "loop_core": 0, "coda": 0, "total": 0 },
+                        }));
+                        continue;
+                    };
+                    let engine = &st.engine;
+                    let is_gguf = engine.gguf_experts.is_some();
                     let tel = engine.telemetry();
-                    let (pre, core, coda) = engine.tide.scheduler.cache.count_vram_resident();
+                    let (pre, core, coda) = if is_gguf {
+                        let e = engine.cfg.n_routed_experts;
+                        let mut p = 0usize;
+                        let mut lc = 0usize;
+                        let mut c = 0usize;
+                        for l in 0..engine.cfg.num_physical_layers {
+                            if engine.cfg.is_loop_core_layer(l) {
+                                lc += e;
+                            } else if l < engine.cfg.loop_start_layer {
+                                p += e;
+                            } else {
+                                c += e;
+                            }
+                        }
+                        (p, lc, c)
+                    } else {
+                        engine.tide.scheduler.cache.count_vram_resident()
+                    };
                     let ram = engine.tide.scheduler.cache.count_ram_resident();
                     let (disk_only, ram_in_flight, ram_dup) = engine.tide.scheduler.cache.ram_tier_breakdown();
                     let (nvfp4_slots, mxfp8_slots) = engine.tide.pool_slots();
@@ -1021,22 +1487,51 @@ fn engine_worker_loop(
                         let tot = h + m;
                         if tot == 0 { 100.0 } else { (h as f64 / tot as f64) * 100.0 }
                     };
+                    let residency_probe = json!({
+                        "nvfp4_slots": nvfp4_slots,
+                        "mxfp8_slots": mxfp8_slots,
+                        "disk_only_experts": disk_only,
+                        "ram_in_flight_experts": ram_in_flight,
+                        "ram_duplicate_experts": ram_dup,
+                        "pool_bw_gbs": engine.tide.last_pool_bw_gbs,
+                        "dxgi_usage_gib": dxgi.map(|(u, _)| u as f64 / (1024.0 * 1024.0 * 1024.0)),
+                        "dxgi_budget_gib": dxgi.map(|(_, b)| b as f64 / (1024.0 * 1024.0 * 1024.0)),
+                    });
+                    let prefix_cache_json = json!({
+                        "requests": st.pc.stats.requests,
+                        "extend_hits": st.pc.stats.extend_hits,
+                        "restore_hits": st.pc.stats.restore_hits,
+                        "cross_restores": st.pc.stats.cross_restores,
+                        "evictions": st.pc.stats.evictions,
+                        "snapshot_tokens": st.pc.snapshot_tokens(),
+                        "misses": st.pc.stats.misses,
+                        "reused_tokens": st.pc.stats.reused_tokens,
+                        "prefilled_tokens": st.pc.stats.prefilled_tokens,
+                        "snapshots_taken": st.pc.stats.snapshots_taken,
+                        "snapshot_positions": st.pc.snapshot_positions(),
+                        "live_tokens": st.pc.live.iter().map(|l| l.len()).collect::<Vec<_>>(),
+                        "snapshot_mib": engine.snapshot_bytes() as f64 / (1024.0 * 1024.0),
+                    });
                     let stats = json!({
                         "model": SERVED_MODEL_NAME,
+                        "state": "ready",
+                        "ready": true,
+                        "mode": if is_gguf { "gguf_100pct_vram" } else { "tidelm_adaptive" },
+                        "gguf_pool_gib": engine.gguf_experts.as_ref().map(|g| g.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                         "rescue_policy": format!("{:?}", engine.tide.scheduler.tide_cfg.rescue_policy),
-                        "last_prefill_tok_s": last_prefill_tok_s,
-                        "last_decode_tok_s": last_decode_tok_s,
-                        "last_req": last_req_probe,
+                        "last_prefill_tok_s": st.last_prefill_tok_s,
+                        "last_decode_tok_s": st.last_decode_tok_s,
+                        "last_req": st.last_req_probe,
                         "lanes": {
-                            "count": n_lanes,
-                            "active": active.iter().filter(|a| a.is_some()).count(),
+                            "count": st.n_lanes,
+                            "active": st.active.iter().filter(|a| a.is_some()).count(),
                             "queued": queue.len(),
-                            "ctx": (0..n_lanes).map(|l| engine.lane_max_seq(l)).collect::<Vec<_>>(),
+                            "ctx": (0..st.n_lanes).map(|l| engine.lane_max_seq(l)).collect::<Vec<_>>(),
                         },
-                        "vram_hit_rate_pct": tel.total_vram_hit_rate() * 100.0,
-                        "prelude_hit_rate_pct": pct(tel.vram_hits_prelude, tel.vram_misses_prelude),
-                        "loop_core_hit_rate_pct": pct(tel.vram_hits_loop, tel.vram_misses_loop),
-                        "coda_hit_rate_pct": pct(tel.vram_hits_coda, tel.vram_misses_coda),
+                        "vram_hit_rate_pct": if is_gguf { 100.0 } else { tel.total_vram_hit_rate() * 100.0 },
+                        "prelude_hit_rate_pct": if is_gguf { 100.0 } else { pct(tel.vram_hits_prelude, tel.vram_misses_prelude) },
+                        "loop_core_hit_rate_pct": if is_gguf { 100.0 } else { pct(tel.vram_hits_loop, tel.vram_misses_loop) },
+                        "coda_hit_rate_pct": if is_gguf { 100.0 } else { pct(tel.vram_hits_coda, tel.vram_misses_coda) },
                         "stage1_sync_rescues": tel.stage1_sync_rescues,
                         "stage1_async_promotions": tel.stage1_async_promotions,
                         "stage1_skipped_tail_misses": tel.stage1_skipped_tail_misses,
@@ -1049,37 +1544,14 @@ fn engine_worker_loop(
                         "prefill_weight_skipped": tel.prefill_weight_skipped,
                         "decode_async_promotions": tel.decode_async_promotions,
                         "prompt_aware_swaps": tel.prompt_aware_swaps,
-                        "experts_vram_resident": { "prelude": pre, "loop_core": core, "coda": coda },
+                        "experts_vram_resident": { "prelude": pre, "loop_core": core, "coda": coda, "total": pre + core + coda },
                         "experts_ram_warm": ram,
-                        "residency_probe": {
-                            "nvfp4_slots": nvfp4_slots,
-                            "mxfp8_slots": mxfp8_slots,
-                            "disk_only_experts": disk_only,
-                            "ram_in_flight_experts": ram_in_flight,
-                            "ram_duplicate_experts": ram_dup,
-                            "pool_bw_gbs": engine.tide.last_pool_bw_gbs,
-                            "dxgi_usage_gib": dxgi.map(|(u, _)| u as f64 / (1024.0 * 1024.0 * 1024.0)),
-                            "dxgi_budget_gib": dxgi.map(|(_, b)| b as f64 / (1024.0 * 1024.0 * 1024.0)),
-                        },
+                        "residency_probe": residency_probe,
                         "rescue": crate::expert_map::rescue_json(&engine.tide.scheduler.rescue_snapshot()),
                         "kv_pool": engine.kv_pool_info().map(|(pages, free, per, _)| json!({"pages": pages, "free": free, "positions_per_page": per})),
-                        "prefix_cache": {
-                            "requests": pc.stats.requests,
-                            "extend_hits": pc.stats.extend_hits,
-                            "restore_hits": pc.stats.restore_hits,
-                            "cross_restores": pc.stats.cross_restores,
-                            "evictions": pc.stats.evictions,
-                            "snapshot_tokens": pc.snapshot_tokens(),
-                            "misses": pc.stats.misses,
-                            "reused_tokens": pc.stats.reused_tokens,
-                            "prefilled_tokens": pc.stats.prefilled_tokens,
-                            "snapshots_taken": pc.stats.snapshots_taken,
-                            "snapshot_positions": pc.snapshot_positions(),
-                            "live_tokens": pc.live.iter().map(|l| l.len()).collect::<Vec<_>>(),
-                            "snapshot_mib": engine.snapshot_bytes() as f64 / (1024.0 * 1024.0),
-                        },
+                        "prefix_cache": prefix_cache_json,
                         "drafter": engine.drafter.as_ref().map(|d| d.kind_name()),
-                        "kv_max_ctx": max_lane_ctx,
+                        "kv_max_ctx": st.max_lane_ctx,
                         "kv_vram_gib": engine.kv_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                         "vram_free_gib": vram_info.as_ref().map(|d| d.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                         "vram_total_gib": vram_info.as_ref().map(|d| d.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
@@ -1097,7 +1569,11 @@ fn engine_worker_loop(
                     async_hysteresis,
                     reply_tx,
                 } => {
-                    let s = &mut engine.tide.scheduler;
+                    let Some(st) = loaded.as_mut() else {
+                        let _ = reply_tx.send(json!({"error": "engine is in standby"}));
+                        continue;
+                    };
+                    let s = &mut st.engine.tide.scheduler;
                     if let Some(p) = rescue_policy {
                         s.tide_cfg.rescue_policy = p;
                     }
@@ -1110,8 +1586,6 @@ fn engine_worker_loop(
                     if let Some(g) = loop_core_gate {
                         s.loop_core_gate = Some(g);
                     }
-                    // A new gate, mode or auto setting: the steered gates start again from the
-                    // configured ones (a budget change alone keeps them).
                     if rescue_policy.is_some() || loop_core_gate.is_some() || rescue_auto_gate.is_some() || rescue_auto_target.is_some() {
                         let mut auto = s.auto_gate();
                         if let Some(on) = rescue_auto_gate {
@@ -1141,9 +1615,67 @@ fn engine_worker_loop(
                         "rescue": crate::expert_map::rescue_json(&s.rescue_snapshot()),
                     }));
                 }
+                EngineCommand::Generate { event_tx, .. } if loaded.is_none() => {
+                    let _ = event_tx.send(StreamEvent::BadRequest {
+                        code: "model_not_loaded",
+                        message: "No model is loaded (server is in standby). Open the Web UI or POST /api/engine/load.".into(),
+                    });
+                }
                 g @ EngineCommand::Generate { .. } => queue.push_back(g),
             }
         }
+
+        if let Some(st) = loaded.as_mut() {
+            step_loaded(st, &mut queue);
+        }
+    }
+}
+
+fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDeque<EngineCommand>) {
+    let LoadedWorkerState {
+        engine,
+        tok,
+        n_lanes,
+        pc,
+        vision,
+        active,
+        lane_demand,
+        last_decode_tok_s,
+        last_req_probe,
+        last_prefill_tok_s,
+        last_prefill_info,
+        max_lane_ctx,
+        batch_decode,
+        fixed_spec_width,
+        drafter_pos,
+        drafter_per_lane,
+        spec_resync_tokens,
+        spec_pred_ema,
+        spec_obs_ema,
+        spec_draft_ema,
+        spec_vbase_ema,
+        batch_spec,
+        batch_spec_rr,
+        idle_shrink_secs: _,
+        idle_since: _,
+        lane_cacheable,
+        lane_last_used,
+        lane_use_tick,
+        model_info: _,
+    } = st;
+    let n_lanes = *n_lanes;
+    let max_lane_ctx = *max_lane_ctx;
+    let batch_decode = *batch_decode;
+    let fixed_spec_width = *fixed_spec_width;
+    let drafter_per_lane = *drafter_per_lane;
+    let spec_resync_tokens = *spec_resync_tokens;
+    let batch_spec = *batch_spec;
+    let set_drafter = |v: &mut Vec<Option<usize>>, lane: usize, pos: Option<usize>| {
+        if !drafter_per_lane {
+            v.iter_mut().for_each(|x| *x = None);
+        }
+        v[lane] = pos;
+    };
 
         // Paged KV: lanes whose pages went to another lane no longer hold their sequence on the
         // device (their conversations live on in the prefix cache's snapshots).
@@ -1255,8 +1787,8 @@ fn engine_worker_loop(
                         engine.select_lane(lane);
                         engine.set_lane_pinned(lane, true);
                         lane_cacheable[lane] = cache_prompt;
-                        lane_use_tick += 1;
-                        lane_last_used[lane] = lane_use_tick;
+                        *lane_use_tick += 1;
+                        lane_last_used[lane] = *lane_use_tick;
                         let _ = engine.tide.scheduler.cache.take_lane_demand(lane);
                         if let Some(d) = &memory {
                             let _ = engine.anticipate(d);
@@ -1269,16 +1801,16 @@ fn engine_worker_loop(
                             };
                         let _ = event_tx.send(StreamEvent::Admitted);
                         if let Some(req) = admit(
-                            &mut engine, &tok, &mut pc, lane, plan, prompt_ids, is_chat, forced_tool,
+                            engine, tok, pc, lane, plan, prompt_ids, is_chat, forced_tool,
                             single_tool_call, max_tokens, sampling, stop_strings, cache_prompt, learn_routing,
-                            drafter_coherent_in, event_tx, &mut last_prefill_tok_s, &mut last_prefill_info,
+                            drafter_coherent_in, event_tx, last_prefill_tok_s, last_prefill_info,
                             vision.as_ref(), &images, &image_starts,
                         ) {
                             if engine.drafter.is_some() {
-                                set_drafter(&mut drafter_pos, lane, drafter_coherent_in.then_some(req.pos));
+                                set_drafter(drafter_pos, lane, drafter_coherent_in.then_some(req.pos));
                             }
                             let mut req = req;
-                            if req.accept(&tok, engine.lane_max_seq(lane)) {
+                            if req.accept(tok, engine.lane_max_seq(lane)) {
                                 // Run post-prefill expert rebalance AFTER emitting Token 1 to the
                                 // client so it does not inflate TTFT (~50-100 ms faster first token).
                                 let reb_swaps: usize = std::env::var("SMALLTIDE_REBALANCE_SWAPS")
@@ -1290,9 +1822,9 @@ fn engine_worker_loop(
                                 }
                                 active[lane] = Some(req);
                             } else {
-                                let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                                last_decode_tok_s = tps;
-                                last_req_probe = Some(probe);
+                                let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                                *last_decode_tok_s = tps;
+                                *last_req_probe = Some(probe);
                             }
                         } else {
                             drafter_pos[lane] = None;
@@ -1372,9 +1904,9 @@ fn engine_worker_loop(
                 if !ok_kv {
                     req.finish_reason = "stop";
                 }
-                let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                last_decode_tok_s = tps;
-                last_req_probe = Some(probe);
+                let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                *last_decode_tok_s = tps;
+                *last_req_probe = Some(probe);
             }
         }
 
@@ -1388,18 +1920,18 @@ fn engine_worker_loop(
                 Ok(false) => {
                     eprintln!("[kv] lane {l}: the KV pool cannot hold position {} - request ends (length)", req.pos + 1);
                     let req = active[l].take().unwrap();
-                    let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                    last_decode_tok_s = tps;
-                    last_req_probe = Some(probe);
+                    let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                    *last_decode_tok_s = tps;
+                    *last_req_probe = Some(probe);
                 }
                 Err(e) => {
                     let msg = engine_error("kv reserve", &e.to_string());
                     let req = active[l].take().unwrap();
                     let _ = req.event_tx.send(StreamEvent::Error(msg));
                     pc.invalidate(l);
-                    let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                    last_decode_tok_s = tps;
-                    last_req_probe = Some(probe);
+                    let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                    *last_decode_tok_s = tps;
+                    *last_req_probe = Some(probe);
                 }
             }
         }
@@ -1432,8 +1964,8 @@ fn engine_worker_loop(
                 })
                 .collect();
             let max_w_cap = fixed_spec_width.unwrap_or(8).min(8);
-            let mut rr = batch_spec_rr % spec_indices.len().max(1);
-            batch_spec_rr = batch_spec_rr.wrapping_add(1);
+            let mut rr = *batch_spec_rr % spec_indices.len().max(1);
+            *batch_spec_rr = batch_spec_rr.wrapping_add(1);
             while budget > 0 {
                 let mut progressed = false;
                 for step in 0..spec_indices.len() {
@@ -1581,9 +2113,9 @@ fn engine_worker_loop(
                         let _ = req.event_tx.send(StreamEvent::Error(engine_error(what, &e)));
                         pc.invalidate(l);
                         drafter_pos[l] = None;
-                        let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                        last_decode_tok_s = tps;
-                        last_req_probe = Some(probe);
+                        let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                        *last_decode_tok_s = tps;
+                        *last_req_probe = Some(probe);
                     }
                 }
                 Ok(outcomes) => {
@@ -1608,9 +2140,9 @@ fn engine_worker_loop(
                             let _ = req.event_tx.send(StreamEvent::Error(engine_error("verify_batch rewind error", &e.to_string())));
                             pc.invalidate(l);
                             drafter_pos[l] = None;
-                            let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                            last_decode_tok_s = tps;
-                            last_req_probe = Some(probe);
+                            let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                            *last_decode_tok_s = tps;
+                            *last_req_probe = Some(probe);
                         }
                     } else {
                         for (si, &l) in act.iter().enumerate() {
@@ -1627,28 +2159,28 @@ fn engine_worker_loop(
                             let mut done = false;
                             for &t in &blocks[si][1..=c] {
                                 req.next_tok = t;
-                                if !req.accept(&tok, lane_max) {
+                                if !req.accept(tok, lane_max) {
                                     done = true;
                                     break;
                                 }
                             }
                             if !done {
                                 req.next_tok = next_tok;
-                                if !req.accept(&tok, lane_max) {
+                                if !req.accept(tok, lane_max) {
                                     done = true;
                                 }
                             }
                             if done {
                                 let req = active[l].take().unwrap();
-                                let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                                last_decode_tok_s = tps;
-                                last_req_probe = Some(probe);
+                                let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                                *last_decode_tok_s = tps;
+                                *last_req_probe = Some(probe);
                             }
                         }
                     }
                 }
             }
-            continue;
+            return;
         }
         if act.len() >= 2 && batch_decode {
             // A batched round feeds no drafter: these lanes' contexts fall behind.
@@ -1680,7 +2212,7 @@ fn engine_worker_loop(
                 let done = match res {
                     Ok(t) => {
                         req.next_tok = t;
-                        !req.accept(&tok, engine.lane_max_seq(l))
+                        !req.accept(tok, engine.lane_max_seq(l))
                     }
                     Err(msg) => {
                         let _ = req.event_tx.send(StreamEvent::Error(engine_error("decode", &msg)));
@@ -1690,12 +2222,12 @@ fn engine_worker_loop(
                 };
                 if done {
                     let req = active[l].take().unwrap();
-                    let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                    last_decode_tok_s = tps;
-                    last_req_probe = Some(probe);
+                    let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                    *last_decode_tok_s = tps;
+                    *last_req_probe = Some(probe);
                 }
             }
-            continue;
+            return;
         }
         // Single-lane speculative decoding (greedy & stochastic rejection sampling) when DSpark is coherent.
         if act.len() == 1 && engine.drafter.is_some() {
@@ -1736,8 +2268,8 @@ fn engine_worker_loop(
                             done = true;
                         }
                         Ok(draft_props) => {
-                            spec_draft_ema = 0.8 * spec_draft_ema + 0.2 * dt_d;
-                            let calib = (spec_obs_ema / spec_pred_ema.max(0.5)).clamp(0.25, 1.80);
+                            *spec_draft_ema = 0.8 * *spec_draft_ema + 0.2 * dt_d;
+                            let calib = (*spec_obs_ema / spec_pred_ema.max(0.5)).clamp(0.25, 1.80);
                             let mut probs = [0.0f64; 7];
                             for (k, prop) in draft_props.iter().enumerate() {
                                 probs[k] = (1.0 / (1.0 + (-(prop.margin as f64)).exp()) * calib).clamp(0.05, 0.98);
@@ -1747,7 +2279,7 @@ fn engine_worker_loop(
                                 for w in 2..=max_w {
                                     surv *= probs[w - 2];
                                     exp_toks += surv;
-                                    let cost = spec_draft_ema + spec_vbase_ema + 2.3 * (w - 1) as f64;
+                                    let cost = *spec_draft_ema + *spec_vbase_ema + 2.3 * (w - 1) as f64;
                                     let rate = exp_toks / cost;
                                     if rate > best_rate {
                                         best_rate = rate;
@@ -1798,13 +2330,13 @@ fn engine_worker_loop(
                                     } else {
                                         let dt_v = tv.elapsed().as_secs_f64() * 1000.0;
                                         req.t_steps = (req.t_steps.0 + 1, req.t_steps.1 + dt_d, req.t_steps.2 + dt_v);
-                                        spec_vbase_ema = 0.85 * spec_vbase_ema + 0.15 * (dt_v - 2.3 * n as f64).clamp(10.0, 30.0);
+                                        *spec_vbase_ema = 0.85 * *spec_vbase_ema + 0.15 * (dt_v - 2.3 * n as f64).clamp(10.0, 30.0);
                                         let eval_n = (c + 1).min(n);
                                         let pred_sum: f64 = (0..eval_n)
                                             .map(|k| 1.0 / (1.0 + (-(draft_props[k].margin as f64)).exp()))
                                             .sum();
-                                        spec_pred_ema = 0.85 * spec_pred_ema + pred_sum;
-                                        spec_obs_ema = 0.85 * spec_obs_ema + c as f64;
+                                        *spec_pred_ema = 0.85 * *spec_pred_ema + pred_sum;
+                                        *spec_obs_ema = 0.85 * *spec_obs_ema + c as f64;
                                         pc.live[l].extend_from_slice(&block[..=c]);
                                         req.pos += c + 1;
                                         req.tap_row = c;
@@ -1812,14 +2344,14 @@ fn engine_worker_loop(
                                         let lane_max = engine.lane_max_seq(l);
                                         for &t in &block[1..=c] {
                                             req.next_tok = t;
-                                            if !req.accept(&tok, lane_max) {
+                                            if !req.accept(tok, lane_max) {
                                                 done = true;
                                                 break;
                                             }
                                         }
                                         if !done {
                                             req.next_tok = next_tok;
-                                            if !req.accept(&tok, lane_max) {
+                                            if !req.accept(tok, lane_max) {
                                                 done = true;
                                             }
                                         }
@@ -1830,11 +2362,11 @@ fn engine_worker_loop(
                     }
                     if done {
                         let req = active[l].take().unwrap();
-                        let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                    last_decode_tok_s = tps;
-                    last_req_probe = Some(probe);
+                        let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                        *last_decode_tok_s = tps;
+                        *last_req_probe = Some(probe);
                     }
-                    continue;
+                    return;
                 }
             }
         }
@@ -1870,12 +2402,11 @@ fn engine_worker_loop(
             }
             if done {
                 let req = active[l].take().unwrap();
-                let (tps, probe) = finish_req(&mut engine, &mut pc, &mut lane_demand, req);
-                last_decode_tok_s = tps;
-                last_req_probe = Some(probe);
+                let (tps, probe) = finish_req(engine, pc, lane_demand, req);
+                *last_decode_tok_s = tps;
+                *last_req_probe = Some(probe);
             }
         }
-    }
 }
 
 /// Prefills a request's prompt on `lane` (reusing the prefix cache per `plan`) and samples its
@@ -2165,7 +2696,91 @@ fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
+fn write_html_response(stream: &mut TcpStream, page: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        page.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.write_all(page.as_bytes());
+    let _ = stream.flush();
+}
+
+#[derive(Deserialize)]
+struct InspectModelReq {
+    gguf_path: String,
+}
+
+#[derive(Deserialize)]
+struct LoadEngineReq {
+    gguf_path: String,
+    #[serde(default)]
+    dflash2_dir: Option<String>,
+    #[serde(default)]
+    max_ctx: Option<usize>,
+    #[serde(default)]
+    kv_fmt: Option<String>,
+    #[serde(default)]
+    spec: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    lanes: Option<usize>,
+}
+
+fn ensure_engine_ready_for_inference(stream: &mut TcpStream, shared: &SharedServerState) -> bool {
+    let lc = shared.lifecycle.lock().unwrap().clone();
+    match lc {
+        ServerLifecycle::Ready { .. } => true,
+        ServerLifecycle::Standby => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &json!({
+                    "error": {
+                        "message": format!(
+                            "No model is loaded (server is in standby). Open http://127.0.0.1:{}/ or POST /api/engine/load to load a GGUF model.",
+                            shared.port
+                        ),
+                        "type": "invalid_request_error",
+                        "code": "model_not_loaded"
+                    }
+                }),
+            );
+            false
+        }
+        ServerLifecycle::Loading { gguf_path, .. } => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &json!({
+                    "error": {
+                        "message": format!("Model '{gguf_path}' is currently loading into VRAM. Retry once ready."),
+                        "type": "invalid_request_error",
+                        "code": "model_loading"
+                    }
+                }),
+            );
+            false
+        }
+        ServerLifecycle::Error(msg) => {
+            write_json_response(
+                stream,
+                "400 Bad Request",
+                &json!({
+                    "error": {
+                        "message": format!("Model failed to load: {msg}"),
+                        "type": "invalid_request_error",
+                        "code": "model_load_error"
+                    }
+                }),
+            );
+            false
+        }
+    }
+}
+
+fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: Arc<SharedServerState>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -2213,9 +2828,212 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
         return;
     }
 
+    if path.starts_with("/api/") {
+        let local = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+        if !local {
+            write_json_response(
+                &mut stream,
+                "403 Forbidden",
+                &json!({
+                    "error": {
+                        "message": "Management API (/api/*) is restricted to loopback callers (127.0.0.1 / ::1).",
+                        "type": "forbidden"
+                    }
+                }),
+            );
+            return;
+        }
+    }
+
     match (method, path) {
+        ("GET", "/") => {
+            write_html_response(&mut stream, crate::webui::PAGE);
+        }
+        ("GET", "/api/status") => {
+            write_json_response(&mut stream, "200 OK", &shared.status_json());
+        }
+        ("GET", "/api/fs/list") => {
+            let p = crate::webui::query_param(query, "path");
+            match crate::webui::list_fs(p.as_deref()) {
+                Ok(v) => write_json_response(&mut stream, "200 OK", &v),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"error": {"message": e, "type": "invalid_request_error"}}),
+                ),
+            }
+        }
+        ("GET", "/api/fs/scan") => {
+            write_json_response(&mut stream, "200 OK", &crate::webui::scan_models());
+        }
+        ("POST", "/api/model/inspect") => {
+            let req: InspectModelReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            let trimmed = req.gguf_path.trim();
+            match crate::webui::inspect_gguf_header_report(std::path::Path::new(trimmed)) {
+                Ok(v) => write_json_response(&mut stream, "200 OK", &v),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"ok": false, "error": {"message": e, "type": "invalid_request_error"}}),
+                ),
+            }
+        }
+        ("POST", "/api/engine/load") => {
+            let req: LoadEngineReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            let gguf_trimmed = req.gguf_path.trim();
+            if gguf_trimmed.is_empty() {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"ok": false, "error": {"message": "gguf_path cannot be empty", "type": "invalid_request_error"}}),
+                );
+                return;
+            }
+            let gguf_path = PathBuf::from(gguf_trimmed);
+            match crate::webui::inspect_gguf_header_report(&gguf_path) {
+                Ok(rep) => {
+                    if !rep["supported"].as_bool().unwrap_or(false) {
+                        let reason = rep["unsupported_reason"].as_str().unwrap_or("unsupported GGUF model").to_string();
+                        write_json_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            &json!({"ok": false, "error": {"message": reason, "type": "invalid_request_error"}}),
+                        );
+                        return;
+                    }
+                }
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e, "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            }
+            let dflash2_dir = req
+                .dflash2_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            if let Some(df) = &dflash2_dir {
+                if !df.join("model.safetensors").is_file() && !df.is_file() {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": format!("DFlash 2 model.safetensors not found in '{}'", df.display()), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            }
+
+            let mut load_s = crate::settings::Settings::from_env();
+            load_s.gguf_path = Some(gguf_path);
+            load_s.dflash2_dir = dflash2_dir;
+            if let Some(ctx) = req.max_ctx {
+                load_s.max_ctx = ctx.clamp(2048, 262_144);
+            }
+            if let Some(kv) = req.kv_fmt.as_deref() {
+                load_s.kv_v_q4 = matches!(kv.trim(), "k8v4" | "v4");
+            }
+            if let Some(sp) = req.spec {
+                load_s.spec = sp;
+            }
+            if let Some(l) = req.lanes {
+                load_s.lanes = l.max(1);
+            }
+            if load_s.spec && load_s.drafter_kind == "dspark" {
+                load_s.drafter_kind = "auto".into();
+            }
+            let extra = load_s.lanes.saturating_sub(1);
+            let lctx = load_s.lane_ctx.min(load_s.max_ctx).max(1024);
+            load_s.kv_tokens_override = Some(load_s.max_ctx + extra * lctx);
+
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx
+                .send(EngineCommand::Load {
+                    settings: load_s,
+                    reasoning_effort: req.reasoning_effort,
+                    reply_tx: tx,
+                })
+                .is_err()
+            {
+                write_json_response(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": {"message": "engine worker down"}}));
+                return;
+            }
+            match rx.recv() {
+                Ok(Ok(info)) => {
+                    write_json_response(&mut stream, "200 OK", &json!({ "ok": true, "state": "ready", "model_info": info }));
+                }
+                Ok(Err(msg)) => {
+                    write_json_response(&mut stream, "500 Internal Server Error", &json!({ "ok": false, "state": "error", "error": { "message": msg, "type": "server_error" } }));
+                }
+                Err(_) => {
+                    write_json_response(&mut stream, "500 Internal Server Error", &json!({ "ok": false, "error": { "message": "engine worker disconnected" } }));
+                }
+            }
+        }
+        ("POST", "/api/engine/unload") => {
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx.send(EngineCommand::Unload { reply_tx: tx }).is_err() {
+                write_json_response(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": {"message": "engine worker down"}}));
+                return;
+            }
+            match rx.recv() {
+                Ok(v) => write_json_response(&mut stream, "200 OK", &v),
+                Err(_) => write_json_response(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": {"message": "engine worker disconnected"}})),
+            }
+        }
+        ("POST", "/api/config/save") => {
+            let req: crate::webui::SaveConfigReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            if let Some(eff) = req.reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                *shared.reasoning_effort.write().unwrap() = Some(eff.to_string());
+            }
+            match crate::webui::save_dotenv_file(&req) {
+                Ok(path) => write_json_response(&mut stream, "200 OK", &json!({ "ok": true, "path": path.to_string_lossy() })),
+                Err(e) => write_json_response(&mut stream, "400 Bad Request", &json!({ "ok": false, "error": { "message": e, "type": "invalid_request_error" } })),
+            }
+        }
         ("GET", "/health") => {
-            write_json_response(&mut stream, "200 OK", &json!({"status": "ok", "model": SERVED_MODEL_NAME}));
+            let lc = shared.lifecycle.lock().unwrap().clone();
+            let (st, ready) = match lc {
+                ServerLifecycle::Ready { .. } => ("ok", true),
+                ServerLifecycle::Standby => ("standby", false),
+                ServerLifecycle::Loading { .. } => ("loading", false),
+                ServerLifecycle::Error(_) => ("error", false),
+            };
+            write_json_response(&mut stream, "200 OK", &json!({"status": st, "ready": ready, "model": SERVED_MODEL_NAME}));
         }
         ("GET", "/v1/models") => {
             let resp = json!({
@@ -2224,22 +3042,20 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
                     "id": SERVED_MODEL_NAME,
                     "object": "model",
                     "created": unix_secs(),
-                    "owned_by": "smalltide",
+                    "owned_by": "fulltide",
                 }]
             });
             write_json_response(&mut stream, "200 OK", &resp);
         }
         ("GET", "/expert-map") => {
-            let page = crate::expert_map::PAGE;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                page.len()
-            );
-            let _ = stream.write_all(resp.as_bytes());
-            let _ = stream.write_all(page.as_bytes());
-            let _ = stream.flush();
+            write_html_response(&mut stream, crate::expert_map::PAGE);
         }
         ("GET", "/v1/expert-map") => {
+            notify_expert_map_polled();
+            if !matches!(*shared.lifecycle.lock().unwrap(), ServerLifecycle::Ready { .. }) {
+                write_json_response(&mut stream, "503 Service Unavailable", &json!({"error": "the engine is in standby (no model loaded)"}));
+                return;
+            }
             // Token text only to this machine: the server has no API keys and may listen on the LAN.
             let local = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
             let ask = crate::expert_map::Ask::parse(query);
@@ -2338,6 +3154,9 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             write_json_response(&mut stream, "500 Internal Server Error", &json!({"error": "engine unavailable"}));
         }
         ("POST", "/v1/chat/completions") => {
+            if !ensure_engine_ready_for_inference(&mut stream, &shared) {
+                return;
+            }
             // Dev: SMALLTIDE_CAPTURE_DIR keeps every chat request body (replaying a failing one).
             if let Some(dir) = std::env::var_os("SMALLTIDE_CAPTURE_DIR") {
                 let f = std::path::Path::new(&dir).join(format!("chat_{}.json", std::time::SystemTime::now()
@@ -2359,7 +3178,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             let rendered = std::str::from_utf8(&body)
                 .map_err(|e| e.to_string())
                 .and_then(chat_format::parse_json)
-                .and_then(|b| render_chat_request(&b));
+                .and_then(|b| render_chat_request(&b, &shared));
             let rendered = rendered.and_then(|(p, f, s, parts)| prepare_images(&parts).map(|im| (p, f, s, im)));
             let (prompt_text, forced_tool, single_tool_call, images) = match rendered {
                 Ok(r) => r,
@@ -2377,10 +3196,11 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             // full (a thinking model can spend hundreds of tokens before its answer starts).
             let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(default_max_tokens());
             let sampling = SamplingParams {
-                temperature: req.temperature.unwrap_or(0.6),
-                top_p: req.top_p.unwrap_or(0.95),
-                top_k: req.top_k.unwrap_or(40),
-                repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+                temperature: req.temperature.unwrap_or_else(default_temperature),
+                top_p: req.top_p.unwrap_or_else(default_top_p),
+                top_k: req.top_k.unwrap_or_else(default_top_k),
+                min_p: req.min_p.unwrap_or_else(default_min_p),
+                repetition_penalty: req.repetition_penalty.unwrap_or_else(default_repetition_penalty),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
             let stop_strings = parse_stop_strings(&req.stop);
@@ -2641,6 +3461,9 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             }
         }
         ("POST", "/v1/completions") => {
+            if !ensure_engine_ready_for_inference(&mut stream, &shared) {
+                return;
+            }
             let req: CompletionReq = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -2663,10 +3486,11 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>) {
             };
             let max_tokens = req.max_tokens.unwrap_or(default_max_tokens());
             let sampling = SamplingParams {
-                temperature: req.temperature.unwrap_or(0.6),
-                top_p: req.top_p.unwrap_or(0.95),
-                top_k: req.top_k.unwrap_or(40),
-                repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+                temperature: req.temperature.unwrap_or_else(default_temperature),
+                top_p: req.top_p.unwrap_or_else(default_top_p),
+                top_k: req.top_k.unwrap_or_else(default_top_k),
+                min_p: req.min_p.unwrap_or_else(default_min_p),
+                repetition_penalty: req.repetition_penalty.unwrap_or_else(default_repetition_penalty),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
             };
             let stop_strings = parse_stop_strings(&req.stop);
@@ -2938,5 +3762,42 @@ mod loop_detect_tests {
         let normal: Vec<u32> = (0..1024).collect();
         assert_eq!(detect_loop(&normal, true, false), None);
         assert_eq!(detect_loop(&normal, false, false), None);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::render_chat_request_with;
+    use crate::chat_format::{parse_json, OJson};
+
+    #[test]
+    fn default_effort_and_strip_preserve_work_without_request_fields() {
+        let body = parse_json(
+            r#"{
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "Hi!", "reasoning_content": "HIDDEN_HISTORY_THINKING"},
+                    {"role": "user", "content": "Next step"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let low = OJson::Str("low".into());
+        let (prompt, _, _, _) = render_chat_request_with(&body, Some(&low), false, false).unwrap();
+        assert!(prompt.contains("Thinking effort level: 0.2"));
+        assert!(!prompt.contains("HIDDEN_HISTORY_THINKING"));
+        assert!(prompt.contains("Hi!"));
+
+        // When client specifies reasoning_effort and override=false, client wins.
+        let body_high = parse_json(
+            r#"{"reasoning_effort": "high", "messages": [{"role": "user", "content": "Hi"}]}"#,
+        )
+        .unwrap();
+        let (p_cli, _, _, _) = render_chat_request_with(&body_high, Some(&low), false, false).unwrap();
+        assert!(p_cli.contains("Thinking effort level: 0.9"));
+
+        // When override=true, server default wins even if client sent "high".
+        let (p_ov, _, _, _) = render_chat_request_with(&body_high, Some(&low), true, false).unwrap();
+        assert!(p_ov.contains("Thinking effort level: 0.2"));
     }
 }

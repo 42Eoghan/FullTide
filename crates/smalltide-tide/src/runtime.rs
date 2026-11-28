@@ -262,6 +262,108 @@ impl<B: ComputeBackend> TideExecutor<B> {
         Ok(exec)
     }
 
+    /// Minimal `TideExecutor` for 100%-VRAM-resident `GgufExpertPool` execution:
+    /// avoids allocating unused ~108 MiB NVFP4/MXFP8 placeholder pools or 512 MiB staging,
+    /// and pre-populates `gpu_slot_table` with an identity `[0..127]` map per physical layer.
+    pub fn new_gguf_dummy(backend: Arc<B>, model_cfg: Inkling2Config) -> Result<Self> {
+        let nvfp4_layout = ExpertSlabLayout::for_inkling2(&model_cfg, DType::NVFP4);
+        let mxfp8_layout = ExpertSlabLayout::for_inkling2(&model_cfg, DType::MXFP8);
+        let vram_pool_nvfp4 = backend.alloc_device(4096)?;
+        let vram_pool_mxfp8 = backend.alloc_device(4096)?;
+
+        let total_experts = model_cfg.num_physical_layers * model_cfg.n_routed_experts;
+        let gpu_slot_table = backend.alloc_device(total_experts * 4)?;
+        let pinned_staging = backend.alloc_pinned(1024 * 1024)?;
+
+        let mut table_ring = Vec::with_capacity(TABLE_UPLOAD_RING);
+        for _ in 0..TABLE_UPLOAD_RING {
+            table_ring.push(TableUploadBuf {
+                pinned: backend.alloc_pinned(total_experts * 4)?,
+                done: backend.create_event()?,
+                used: false,
+            });
+        }
+
+        let compute_stream = backend.create_stream(QueueKind::Compute)?;
+        let copy_stream = backend.create_stream(QueueKind::AsyncCopyH2D)?;
+        let dma_event = backend.create_event()?;
+        let kick_event = backend.create_event()?;
+        let compute_fence = backend.create_event()?;
+
+        let tide_cfg = TideConfig {
+            pinned_staging_mib: 1,
+            max_async_vram_promotions_per_token: 0,
+            max_async_ram_promotions_per_token: 0,
+            rescue_policy: smalltide_core::RescuePolicy::Disabled,
+            ..TideConfig::default()
+        };
+        let scheduler = TideScheduler::new(model_cfg.clone(), tide_cfg, 0, 0);
+
+        let exec = Self {
+            backend,
+            scheduler,
+            nvfp4_layout,
+            mxfp8_layout,
+            vram_pool_nvfp4,
+            vram_pool_mxfp8,
+            gpu_slot_table,
+            pinned_staging,
+            staging_cursor: 0,
+            staging_sync_needed: false,
+            table_ring,
+            table_ring_cursor: 0,
+            ram_slabs: HashMap::new(),
+            ram_pinned_budget: 0,
+            ram_pinned_bytes: 0,
+            pinned_slabs: HashMap::new(),
+            uploads_issued: 0,
+            uploads_synced: 0,
+            pinned_uploads: 0,
+            rescue_stats: (0, 0.0, 0.0),
+            last_rescue_ms: (0.0, 0.0),
+            stage_copy: (0.0, 0),
+            rescue_hist: [(0, 0.0, 0.0); 4],
+            stage_disk: (0.0, 0, 0),
+            stage_kick: false,
+            kick_event,
+            stage2_worker: None,
+            pending_batches: VecDeque::new(),
+            free_events: Vec::new(),
+            rescue_hold_limit: std::time::Duration::from_millis(250),
+            copy_stall: None,
+            rescue_hold_timeouts: 0,
+            compute_stream,
+            copy_stream,
+            dma_event,
+            compute_fence,
+            pool_slots: (1, 1),
+            pools_allocated: false,
+            last_pool_bw_gbs: 0.0,
+            mxfp8_host_mapped: false,
+            mxfp8_host: None,
+        };
+
+        let n_exp = model_cfg.n_routed_experts;
+        let table: Vec<u32> = (0..total_experts).map(|i| (i % n_exp) as u32).collect();
+        let byte_len = table.len() * 4;
+        let table_bytes: &[u8] =
+            unsafe { std::slice::from_raw_parts(table.as_ptr() as *const u8, byte_len) };
+        unsafe {
+            let dst = exec.backend.pinned_as_mut_slice(exec.table_ring[0].pinned)?;
+            dst[..byte_len].copy_from_slice(table_bytes);
+        }
+        exec.backend.memcpy_h2d_async(
+            exec.gpu_slot_table,
+            0,
+            exec.table_ring[0].pinned,
+            0,
+            byte_len,
+            exec.compute_stream,
+        )?;
+        exec.backend.sync_stream(exec.compute_stream)?;
+        Ok(exec)
+    }
+
     /// Allocates the full NVFP4 / MXFP8 expert pools (idempotent). Call after every other
     /// long-lived device buffer exists and before the first transfer.
     pub fn allocate_pools(&mut self) -> Result<()> {

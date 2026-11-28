@@ -36,6 +36,32 @@ pub fn prefill_chunk() -> usize {
 pub fn set_prefill_chunk(rows: usize) {
     PREFILL_CHUNK_ROWS.store(rows.clamp(64, 1024), std::sync::atomic::Ordering::Relaxed);
 }
+
+const EXPERT_MAP_ACTIVE_WINDOW_MS: u64 = 5_000;
+static EXPERT_MAP_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static EXPERT_MAP_LAST_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn expert_map_now_ms() -> u64 {
+    // +1 ensures a poll during millisecond 0 is distinct from "never polled" (0).
+    EXPERT_MAP_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Records that `/v1/expert-map` was polled, enabling GGUF live route logging for 5 seconds.
+pub fn mark_expert_map_polled() {
+    EXPERT_MAP_LAST_POLL_MS.store(expert_map_now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true when `/v1/expert-map` was polled within the last 5 seconds.
+#[inline]
+pub fn is_expert_map_active() -> bool {
+    let last = EXPERT_MAP_LAST_POLL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    expert_map_now_ms().saturating_sub(last) <= EXPERT_MAP_ACTIVE_WINDOW_MS
+}
+
 const MAX_ATTN_RES_BLOCKS: usize = 8;
 
 /// Optional per-component wall-clock breakdown (accumulated across steps when profiling is enabled).
@@ -65,6 +91,7 @@ pub struct SamplingParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    pub min_p: f32,
     pub repetition_penalty: f32,
     pub seed: u64,
 }
@@ -75,6 +102,7 @@ impl Default for SamplingParams {
             temperature: 0.0, // Greedy by default for deterministic verification
             top_p: 0.95,
             top_k: 40,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             seed: 42,
         }
@@ -82,18 +110,20 @@ impl Default for SamplingParams {
 }
 
 /// Rewindable sequence state (local KV rings + short-conv histories, plus optional DSpark drafter
-/// KV state) after `pos` tokens, held in pinned host RAM. Created and restored by
-/// `Inkling2Engine::{snapshot,restore}_state`.
+/// KV state) after `pos` tokens, held in ordinary pageable host RAM (`Vec<u8>`) so Windows WDDM
+/// never pins gigabytes of shared GPU memory across cached conversation snapshots. Created and
+/// restored by `Inkling2Engine::{snapshot,restore}_state` through a single reusable 16 MiB pinned
+/// staging buffer.
 pub struct SeqSnapshot {
     pub pos: usize,
     pub drafter_valid: bool,
-    host: PinnedBuf,
+    data: Vec<u8>,
 }
 
 impl SeqSnapshot {
-    /// Pinned host bytes this snapshot holds.
+    /// Host RAM bytes this snapshot holds.
     pub fn host_bytes(&self) -> usize {
-        self.host.size_bytes
+        self.data.len()
     }
 }
 
@@ -249,6 +279,7 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     pub cfg: Inkling2Config,
     pub dense: Inkling2DenseGpu<B>,
     pub tide: TideExecutor<B>,
+    pub gguf_experts: Option<crate::gguf_experts::GgufExpertPool<B>>,
     pub global_max_seq: usize,
     pub(crate) layer_states: Vec<LogicalLayerState>,
     pub(crate) scratch: ActivationScratch,
@@ -338,6 +369,8 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     pub capture_taps: bool,
     /// `[MAX_BATCH_ROWS * 33]` u32/f32 argmax output + parallel reduction scratch.
     argmax_rows_buf: Option<DeviceBuf>,
+    /// Single reusable 16 MiB pinned staging buffer for pageable `SeqSnapshot` D2H/H2D transfers.
+    snap_stage: Option<PinnedBuf>,
     /// Starting position of the most recent `verify` whose drafter tap ingest is deferred to `verify_rewind`.
     verify_ingest_pos0: Option<usize>,
     /// Prompt-aware loading: max async swaps between prefill chunks / before a request.
@@ -573,6 +606,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             cfg,
             dense,
             tide,
+            gguf_experts: None,
             global_max_seq,
             layer_states,
             scratch,
@@ -628,6 +662,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             dev_rounds: 0,
             dev_unique_resident: 0,
             argmax_rows_buf: None,
+            snap_stage: None,
             verify_ingest_pos0: None,
             prefill_chunk_swaps: 96,
             anticipate_swaps: 256,
@@ -635,6 +670,11 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             anticipate_wait: true,
             profile: StepProfile::default(),
         })
+    }
+
+    /// Attaches a 100%-VRAM-resident `GgufExpertPool` (disables Tide runtime transfers/rescues).
+    pub fn attach_gguf_experts(&mut self, pool: crate::gguf_experts::GgufExpertPool<B>) {
+        self.gguf_experts = Some(pool);
     }
 
     /// Total KV cache + short-conv VRAM allocated across all lanes (deduplicating the shared pool).
@@ -775,6 +815,111 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.snapshot_state_opt(pos, snap, save_drafter)
     }
 
+    fn ensure_snap_stage(&mut self) -> Result<PinnedBuf> {
+        const SNAP_STAGE_BYTES: usize = 16 * 1024 * 1024;
+        if let Some(p) = self.snap_stage {
+            return Ok(p);
+        }
+        let p = self.backend.alloc_pinned(SNAP_STAGE_BYTES)?;
+        self.snap_stage = Some(p);
+        Ok(p)
+    }
+
+    fn d2h_regions_into_vec(&mut self, regions: &[(DeviceBuf, usize)], dst: &mut [u8]) -> Result<()> {
+        let total: usize = regions.iter().map(|&(_, len)| len).sum();
+        if total != dst.len() {
+            return Err(smalltide_core::SmallTideError::Backend {
+                backend: "engine",
+                message: format!("snapshot_state size mismatch: regions={total} != dst={}", dst.len()),
+            });
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let stage = self.ensure_snap_stage()?;
+        let cap = stage.size_bytes;
+        let s = self.tide.compute_stream;
+        let mut stage_used = 0usize;
+        let mut dst_off = 0usize;
+        for &(buf, len) in regions {
+            let mut off = 0usize;
+            while off < len {
+                if stage_used == cap {
+                    self.backend.sync_stream(s)?;
+                    let sl = unsafe { self.backend.pinned_as_mut_slice(stage)? };
+                    dst[dst_off..dst_off + stage_used].copy_from_slice(&sl[..stage_used]);
+                    dst_off += stage_used;
+                    stage_used = 0;
+                }
+                let take = (len - off).min(cap - stage_used);
+                self.backend.memcpy_d2h_async(stage, stage_used, buf.slice(off, take), 0, take, s)?;
+                stage_used += take;
+                off += take;
+            }
+        }
+        if stage_used > 0 {
+            self.backend.sync_stream(s)?;
+            let sl = unsafe { self.backend.pinned_as_mut_slice(stage)? };
+            dst[dst_off..dst_off + stage_used].copy_from_slice(&sl[..stage_used]);
+            dst_off += stage_used;
+        }
+        debug_assert_eq!(dst_off, total);
+        Ok(())
+    }
+
+    fn h2d_vec_into_regions(&mut self, src: &[u8], ops: &[(Option<DeviceBuf>, usize)]) -> Result<()> {
+        let expected: usize = ops.iter().map(|&(_, len)| len).sum();
+        if expected != src.len() {
+            return Err(smalltide_core::SmallTideError::Backend {
+                backend: "engine",
+                message: format!("restore_state size mismatch: expected={expected} != snap={}", src.len()),
+            });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let stage = self.ensure_snap_stage()?;
+        let cap = stage.size_bytes;
+        let s = self.tide.compute_stream;
+        let mut src_off = 0usize;
+        let mut stage_used = 0usize;
+        let mut pending: Vec<(DeviceBuf, usize, usize)> = Vec::new();
+        for &(buf_opt, len) in ops {
+            let Some(buf) = buf_opt else {
+                src_off += len;
+                continue;
+            };
+            let mut off = 0usize;
+            while off < len {
+                if stage_used == cap {
+                    for &(dev_dst, st_off, take) in &pending {
+                        self.backend.memcpy_h2d_async(dev_dst, 0, stage, st_off, take, s)?;
+                    }
+                    self.backend.sync_stream(s)?;
+                    pending.clear();
+                    stage_used = 0;
+                }
+                let take = (len - off).min(cap - stage_used);
+                unsafe {
+                    self.backend.pinned_as_mut_slice(stage)?[stage_used..stage_used + take]
+                        .copy_from_slice(&src[src_off..src_off + take]);
+                }
+                pending.push((buf.slice(off, take), stage_used, take));
+                stage_used += take;
+                off += take;
+                src_off += take;
+            }
+        }
+        if !pending.is_empty() {
+            for &(dev_dst, st_off, take) in &pending {
+                self.backend.memcpy_h2d_async(dev_dst, 0, stage, st_off, take, s)?;
+            }
+            self.backend.sync_stream(s)?;
+        }
+        debug_assert_eq!(src_off, src.len());
+        Ok(())
+    }
+
     /// Like `snapshot_state`, allowing callers (e.g., multi-lane server) to specify whether the
     /// drafter's KV state is currently coherent for this sequence and should be captured too.
     pub fn snapshot_state_opt(
@@ -783,140 +928,97 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         snap: &mut Option<SeqSnapshot>,
         save_drafter: bool,
     ) -> Result<()> {
-        let s = self.tide.compute_stream;
         let save_drafter = save_drafter && self.drafter.is_some();
         let dflash2_paged = save_drafter && self.drafter.as_ref().is_some_and(|d| d.is_dflash2_paged());
 
-        if let Some((pool, bufs)) = self.kv_pool.as_ref() {
+        let mut regions: Vec<(DeviceBuf, usize)> = Vec::new();
+        let total: usize = if let Some((pool, bufs)) = self.kv_pool.as_ref() {
             let bufs = *bufs;
             let pages = pool.snapshot_pages(self.active_lane, pos, dflash2_paged);
-            let page_bytes = self.pool_page_bytes();
             let sconv = self.sconv_regions();
-            let sconv_bytes: usize = sconv.iter().map(|b| b.size_bytes).sum();
-            let unpaged_drafter_bytes = if save_drafter && !dflash2_paged {
-                let d = self.drafter.as_ref().unwrap();
-                d.local_kv_regions().iter().map(|b| b.size_bytes).sum::<usize>()
-                    + d.global_kv_regions().iter().map(|r| pos * r.1).sum::<usize>()
-            } else {
-                0
-            };
-            let total = sconv_bytes + pages.total_pages() * page_bytes + unpaged_drafter_bytes;
-            let oversized = |sz: usize| sz > total.saturating_mul(2).saturating_add(64 << 20);
-            if snap.as_ref().map_or(true, |x| x.host.size_bytes < total || oversized(x.host.size_bytes)) {
-                if let Some(old) = snap.take() {
-                    self.backend.sync_stream(s)?;
-                    self.backend.free_pinned(old.host)?;
-                }
-                let alloc = (total + total / 8).max(4096);
-                *snap = Some(SeqSnapshot { pos, drafter_valid: save_drafter, host: self.backend.alloc_pinned(alloc)? });
-            }
-            let sn = snap.as_mut().unwrap();
-            sn.pos = pos;
-            sn.drafter_valid = save_drafter;
-            let mut off = 0usize;
             for b in sconv {
-                self.backend.memcpy_d2h_async(sn.host, off, b, 0, b.size_bytes, s)?;
-                off += b.size_bytes;
+                regions.push((b, b.size_bytes));
             }
             let pp = crate::kv_pager::PAGE_POS;
             let (kb, ksb, vb, vsb) = self.pool_per_pos_bytes();
-            let copy_page_d2h = |off: &mut usize, pg: u32| -> Result<()> {
+            let mut push_page = |pg: u32| {
                 let p = pg as usize * pp;
                 for (buf, per_pos) in [(bufs.k, kb), (bufs.ks, ksb), (bufs.v, vb), (bufs.vs, vsb)] {
                     let len = pp * per_pos;
-                    self.backend.memcpy_d2h_async(sn.host, *off, buf.slice(p * per_pos, len), 0, len, s)?;
-                    *off += len;
+                    regions.push((buf.slice(p * per_pos, len), len));
                 }
-                Ok(())
             };
             for layer in &pages.local {
                 for &(_, pg) in layer {
-                    copy_page_d2h(&mut off, pg)?;
+                    push_page(pg);
                 }
             }
             for layer in &pages.global {
                 for &pg in layer {
-                    copy_page_d2h(&mut off, pg)?;
+                    push_page(pg);
                 }
             }
             if dflash2_paged {
                 for layer in &pages.drafter {
                     for &(_, pg) in layer {
-                        copy_page_d2h(&mut off, pg)?;
+                        push_page(pg);
                     }
                 }
             } else if save_drafter {
                 let d = self.drafter.as_ref().unwrap();
                 for b in d.local_kv_regions() {
-                    self.backend.memcpy_d2h_async(sn.host, off, b, 0, b.size_bytes, s)?;
-                    off += b.size_bytes;
+                    regions.push((b, b.size_bytes));
                 }
                 for (buf, per_pos) in d.global_kv_regions() {
                     if pos > 0 {
                         let len = pos * per_pos;
-                        self.backend.memcpy_d2h_async(sn.host, off, buf.slice(0, len), 0, len, s)?;
-                        off += len;
+                        regions.push((buf.slice(0, len), len));
                     }
                 }
             }
-            self.backend.sync_stream(s)?;
-            return Ok(());
-        }
-
-        let target_total = self.snapshot_bytes()
-            + self.global_kv_regions().iter().map(|r| pos * r.1).sum::<usize>();
-        let drafter_total = if save_drafter {
-            let d = self.drafter.as_ref().unwrap();
-            d.local_kv_regions().iter().map(|b| b.size_bytes).sum::<usize>()
-                + d.global_kv_regions().iter().map(|r| pos * r.1).sum::<usize>()
+            regions.iter().map(|&(_, len)| len).sum()
         } else {
-            0
-        };
-        let total = target_total + drafter_total;
-        let oversized = |sz: usize| sz > total.saturating_mul(2).saturating_add(64 << 20);
-        if snap.as_ref().map_or(true, |x| x.host.size_bytes < total || oversized(x.host.size_bytes)) {
-            if let Some(old) = snap.take() {
-                self.backend.sync_stream(s)?;
-                self.backend.free_pinned(old.host)?;
+            for b in self.snapshot_regions() {
+                regions.push((b, b.size_bytes));
             }
-            // A little headroom so a recycled buffer fits the next, slightly longer prefix.
-            let alloc = total + total / 8;
-            *snap = Some(SeqSnapshot { pos, drafter_valid: save_drafter, host: self.backend.alloc_pinned(alloc)? });
-        }
-        let sn = snap.as_mut().unwrap();
-        sn.pos = pos;
-        sn.drafter_valid = save_drafter;
-        let mut off = 0usize;
-        for b in self.snapshot_regions() {
-            self.backend.memcpy_d2h_async(sn.host, off, b, 0, b.size_bytes, s)?;
-            off += b.size_bytes;
-        }
-        let runs = self.kv_runs(pos);
-        for (buf, per_pos) in self.global_kv_regions() {
-            for &(first, n) in &runs {
-                let len = n * per_pos;
-                self.backend.memcpy_d2h_async(sn.host, off, buf.slice(first * per_pos, len), 0, len, s)?;
-                off += len;
-            }
-        }
-        if save_drafter {
-            let d = self.drafter.as_ref().unwrap();
-            for b in d.local_kv_regions() {
-                self.backend.memcpy_d2h_async(sn.host, off, b, 0, b.size_bytes, s)?;
-                off += b.size_bytes;
-            }
-            for (buf, per_pos) in d.global_kv_regions() {
+            let runs = self.kv_runs(pos);
+            for (buf, per_pos) in self.global_kv_regions() {
                 for &(first, n) in &runs {
                     let len = n * per_pos;
-                    self.backend.memcpy_d2h_async(sn.host, off, buf.slice(first * per_pos, len), 0, len, s)?;
-                    off += len;
+                    regions.push((buf.slice(first * per_pos, len), len));
                 }
             }
+            if save_drafter {
+                let d = self.drafter.as_ref().unwrap();
+                for b in d.local_kv_regions() {
+                    regions.push((b, b.size_bytes));
+                }
+                for (buf, per_pos) in d.global_kv_regions() {
+                    for &(first, n) in &runs {
+                        let len = n * per_pos;
+                        regions.push((buf.slice(first * per_pos, len), len));
+                    }
+                }
+            }
+            regions.iter().map(|&(_, len)| len).sum()
+        };
+
+        let oversized = |sz: usize| sz > total.saturating_mul(2).saturating_add(64 << 20);
+        if let Some(sn) = snap.as_mut() {
+            sn.pos = pos;
+            sn.drafter_valid = save_drafter;
+            if oversized(sn.data.capacity()) {
+                sn.data = vec![0u8; total];
+            } else {
+                sn.data.resize(total, 0u8);
+            }
+        } else {
+            *snap = Some(SeqSnapshot { pos, drafter_valid: save_drafter, data: vec![0u8; total] });
         }
-        // Complete the batched D2H transfers before subsequent prefill kernels launch so WDDM does
-        // not accumulate hundreds of megabytes of DMA packets behind compute work.
-        self.backend.sync_stream(s)?;
-        Ok(())
+        let mut data = std::mem::take(&mut snap.as_mut().unwrap().data);
+        let res = self.d2h_regions_into_vec(&regions, &mut data);
+        snap.as_mut().unwrap().data = data;
+        res
     }
 
     /// Restores a snapshot taken by `snapshot_state`; the next token to process is `snap.pos`.
@@ -924,9 +1026,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// sequence starts with it) and is not copied back. When `snap.drafter_valid` is true and a
     /// drafter is attached, its KV state is also restored.
     pub fn restore_state(&mut self, snap: &SeqSnapshot, global: bool) -> Result<()> {
-        let s = self.tide.compute_stream;
         let lane = self.active_lane;
         let dflash2_paged = snap.drafter_valid && self.drafter.as_ref().is_some_and(|d| d.is_dflash2_paged());
+
+        let mut ops: Vec<(Option<DeviceBuf>, usize)> = Vec::new();
+        let push_active = |ops: &mut Vec<(Option<DeviceBuf>, usize)>, buf: DeviceBuf, len: usize| {
+            ops.push((Some(buf), len));
+        };
 
         if self.kv_pool.is_some() {
             // If `global == true`, drop everything first so fresh contiguous pages are allocated.
@@ -937,123 +1043,114 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 let (pool, bufs) = self.kv_pool.as_ref().unwrap();
                 (*bufs, pool.snapshot_pages(lane, snap.pos, dflash2_paged))
             };
-            let mut off = 0usize;
             for b in self.sconv_regions() {
-                self.backend.memcpy_h2d_async(b, 0, snap.host, off, b.size_bytes, s)?;
-                off += b.size_bytes;
+                push_active(&mut ops, b, b.size_bytes);
             }
             let pp = crate::kv_pager::PAGE_POS;
             let (kb, ksb, vb, vsb) = self.pool_per_pos_bytes();
             let page_bytes = self.pool_page_bytes();
-            let copy_page_h2d = |off: &mut usize, pg: u32| -> Result<()> {
-                let p = pg as usize * pp;
-                for (buf, per_pos) in [(bufs.k, kb), (bufs.ks, ksb), (bufs.v, vb), (bufs.vs, vsb)] {
-                    let len = pp * per_pos;
-                    self.backend.memcpy_h2d_async(buf.slice(p * per_pos, len), 0, snap.host, *off, len, s)?;
-                    *off += len;
-                }
-                Ok(())
-            };
             for layer in &pages.local {
                 for &(_, pg) in layer {
-                    copy_page_h2d(&mut off, pg)?;
+                    let p = pg as usize * pp;
+                    for (buf, per_pos) in [(bufs.k, kb), (bufs.ks, ksb), (bufs.v, vb), (bufs.vs, vsb)] {
+                        let len = pp * per_pos;
+                        push_active(&mut ops, buf.slice(p * per_pos, len), len);
+                    }
                 }
             }
             if global {
                 for layer in &pages.global {
                     for &pg in layer {
-                        copy_page_h2d(&mut off, pg)?;
+                        let p = pg as usize * pp;
+                        for (buf, per_pos) in [(bufs.k, kb), (bufs.ks, ksb), (bufs.v, vb), (bufs.vs, vsb)] {
+                            let len = pp * per_pos;
+                            push_active(&mut ops, buf.slice(p * per_pos, len), len);
+                        }
                     }
                 }
             } else {
-                off += pages.global.iter().map(Vec::len).sum::<usize>() * page_bytes;
+                let skip = pages.global.iter().map(Vec::len).sum::<usize>() * page_bytes;
+                if skip > 0 {
+                    ops.push((None, skip));
+                }
             }
             if dflash2_paged {
                 for layer in &pages.drafter {
                     for &(_, pg) in layer {
-                        copy_page_h2d(&mut off, pg)?;
+                        let p = pg as usize * pp;
+                        for (buf, per_pos) in [(bufs.k, kb), (bufs.ks, ksb), (bufs.v, vb), (bufs.vs, vsb)] {
+                            let len = pp * per_pos;
+                            push_active(&mut ops, buf.slice(p * per_pos, len), len);
+                        }
                     }
                 }
             } else if snap.drafter_valid {
                 if let Some(d) = self.drafter.as_ref() {
                     for b in d.local_kv_regions() {
-                        self.backend.memcpy_h2d_async(b, 0, snap.host, off, b.size_bytes, s)?;
-                        off += b.size_bytes;
+                        push_active(&mut ops, b, b.size_bytes);
                     }
                     for (buf, per_pos) in d.global_kv_regions() {
                         if snap.pos > 0 {
                             let len = snap.pos * per_pos;
-                            self.backend.memcpy_h2d_async(buf.slice(0, len), 0, snap.host, off, len, s)?;
-                            off += len;
+                            push_active(&mut ops, buf.slice(0, len), len);
                         }
                     }
                 }
             }
-            self.backend.sync_stream(s)?;
-            return Ok(());
+            return self.h2d_vec_into_regions(&snap.data, &ops);
         }
 
         self.kv_release(lane, snap.pos)?;
         self.kv_ensure(lane, snap.pos)?;
-        let mut off = 0usize;
         for b in self.snapshot_regions() {
-            self.backend.memcpy_h2d_async(b, 0, snap.host, off, b.size_bytes, s)?;
-            off += b.size_bytes;
+            push_active(&mut ops, b, b.size_bytes);
         }
         if global {
             let runs = self.kv_runs(snap.pos);
             for (buf, per_pos) in self.global_kv_regions() {
                 for &(first, n) in &runs {
                     let len = n * per_pos;
-                    self.backend.memcpy_h2d_async(buf.slice(first * per_pos, len), 0, snap.host, off, len, s)?;
-                    off += len;
+                    push_active(&mut ops, buf.slice(first * per_pos, len), len);
                 }
             }
         } else {
-            off += self.global_kv_regions().iter().map(|r| snap.pos * r.1).sum::<usize>();
+            let skip = self.global_kv_regions().iter().map(|r| snap.pos * r.1).sum::<usize>();
+            if skip > 0 {
+                ops.push((None, skip));
+            }
         }
         if snap.drafter_valid {
             if let Some(d) = self.drafter.as_ref() {
                 for b in d.local_kv_regions() {
-                    self.backend.memcpy_h2d_async(b, 0, snap.host, off, b.size_bytes, s)?;
-                    off += b.size_bytes;
+                    push_active(&mut ops, b, b.size_bytes);
                 }
                 let runs = self.kv_runs(snap.pos);
                 for (buf, per_pos) in d.global_kv_regions() {
                     for &(first, n) in &runs {
                         let len = n * per_pos;
-                        self.backend.memcpy_h2d_async(buf.slice(first * per_pos, len), 0, snap.host, off, len, s)?;
-                        off += len;
+                        push_active(&mut ops, buf.slice(first * per_pos, len), len);
                     }
                 }
             }
         }
-        self.backend.sync_stream(s)?;
+        self.h2d_vec_into_regions(&snap.data, &ops)
+    }
+
+    /// Frees a snapshot's pageable host buffer.
+    pub fn free_snapshot(&mut self, _snap: SeqSnapshot) -> Result<()> {
         Ok(())
     }
 
-    /// Frees a snapshot's pinned buffer.
-    pub fn free_snapshot(&mut self, snap: SeqSnapshot) -> Result<()> {
-        self.backend.sync_stream(self.tide.compute_stream)?;
-        self.backend.free_pinned(snap.host)
-    }
-
-    /// Frees a batch of snapshot pinned buffers, syncing the compute stream once if non-empty.
+    /// Frees a batch of snapshot pageable host buffers.
     pub fn free_snapshots(&mut self, snaps: impl IntoIterator<Item = SeqSnapshot>) -> Result<()> {
-        let mut iter = snaps.into_iter().peekable();
-        if iter.peek().is_none() {
-            return Ok(());
-        }
-        self.backend.sync_stream(self.tide.compute_stream)?;
-        for snap in iter {
-            self.backend.free_pinned(snap.host)?;
-        }
+        for _ in snaps {}
         Ok(())
     }
 
     /// Resets all 48 logical layers' short-conv history for a fresh sequence (pos = 0).
     pub fn reset_sequence(&mut self) -> Result<()> {
         let s = self.tide.compute_stream;
+        self.route_log_inflight = false;
         self.kv_release(self.active_lane, 0)?;
         let h = self.cfg.hidden_size;
         let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
@@ -1161,7 +1258,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     pub fn post_decode_tide_step(&mut self) -> Result<()> {
         self.consume_route_log()?;
         self.tokens_decoded += 1;
-        self.tide_step_pending = true;
+        if self.gguf_experts.is_none() {
+            self.tide_step_pending = true;
+        }
         Ok(())
     }
 
@@ -1213,6 +1312,9 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if let Some((lane, pos, token)) = self.map_last_tok.take().filter(|_| !self.route_log_is_prefill) {
             let picks = self.route_picks(&words, num_logical, 0, ROUTE_WORDS);
             self.routes.push(lane, pos, token, 8, picks);
+        }
+        if self.gguf_experts.is_some() {
+            return Ok(());
         }
         for il in 0..num_logical {
             if self.layer_planned[il] {
@@ -1348,7 +1450,10 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.kv_ensure(lane, pos + 1)?;
             self.kv_ensure_local(lane, None, pos.saturating_sub(local_win), pos + 1)?;
         }
-        self.map_batch_rows = rows.iter().map(|&(lane, tok, pos)| (lane, pos, tok)).collect();
+        self.map_batch_rows.clear();
+        if self.gguf_experts.is_none() || is_expert_map_active() {
+            self.map_batch_rows.extend(rows.iter().map(|&(lane, tok, pos)| (lane, pos, tok)));
+        }
         let m = rows.len();
         if m == 0 || m > MAX_BATCH_ROWS {
             return Err(smalltide_core::SmallTideError::Backend {
@@ -2251,6 +2356,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// layer 0, `stride` words a layer): (expert, share of the layer's routing weight, missed =
     /// not resident in VRAM now and not rescued inline in this step, i.e. the pick was skipped).
     fn route_picks(&self, words: &[u32], n_log: usize, off: usize, stride: usize) -> Vec<(u16, f32, bool)> {
+        let gguf = self.gguf_experts.is_some();
         let mut picks = Vec::with_capacity(n_log * 8);
         for il in 0..n_log {
             let (phys, _) = crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16));
@@ -2259,8 +2365,12 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let inv = if tot > 1e-8 { 1.0 / tot } else { 0.0 };
             for k in 0..8 {
                 let e = w[k] as u16;
-                let id = smalltide_core::ExpertId { layer: phys, expert: e };
-                let missed = !self.tide.scheduler.cache.is_vram_hit(id) && !self.tide.scheduler.was_rescued_this_step(id);
+                let missed = if gguf {
+                    false
+                } else {
+                    let id = smalltide_core::ExpertId { layer: phys, expert: e };
+                    !self.tide.scheduler.cache.is_vram_hit(id) && !self.tide.scheduler.was_rescued_this_step(id)
+                };
                 picks.push((e, f32::from_bits(w[8 + k]) * inv, missed));
             }
         }
@@ -2272,13 +2382,31 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// than this sequence number are copied.
     pub fn expert_map(&self, busy: bool, since: u64) -> smalltide_tide::expert_map::ExpertMap {
         use smalltide_tide::expert_map::{ExpertMap, HOT, LOADING, RESIDENT};
-        let cache = &self.tide.scheduler.cache;
         let e = self.cfg.n_routed_experts;
         let n_log = self.layer_planned.len();
         let layers: Vec<usize> = (0..n_log).collect();
         let physical: Vec<usize> = (0..n_log)
             .map(|il| crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16)).0 .0 as usize)
             .collect();
+        let routes = self.routes.recent(6.0, 400).into_iter().filter(|r| r.seq > since).collect();
+        if self.gguf_experts.is_some() {
+            return ExpertMap {
+                layers,
+                physical,
+                experts: e,
+                state: vec![RESIDENT; n_log * e],
+                demand: None,
+                slots: self.cfg.num_physical_layers * e,
+                spare: 0,
+                world: 1,
+                busy,
+                counters: Vec::new(),
+                events: Vec::new(),
+                routes,
+                rescue: None,
+            };
+        }
+        let cache = &self.tide.scheduler.cache;
         let mut state = Vec::with_capacity(n_log * e);
         let mut demand = Vec::with_capacity(n_log * e);
         for il in 0..n_log {
@@ -2308,7 +2436,6 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             ("background reads", t.stage2_disk_reads.saturating_sub(t.rescue_disk_reads) as f64),
         ];
         let (n4, m8) = self.tide.pool_slots();
-        let routes = self.routes.recent(6.0, 400).into_iter().filter(|r| r.seq > since).collect();
         ExpertMap {
             layers,
             physical,
@@ -3023,7 +3150,11 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.tide.scheduler.clear_step_rescued();
         }
         self.verify_rescue_active = use_verify_rescue;
-        self.map_batch_rows = tokens.iter().enumerate().map(|(i, &t)| (self.active_lane, pos0 + i, t)).collect();
+        self.map_batch_rows.clear();
+        if self.gguf_experts.is_none() || is_expert_map_active() {
+            self.map_batch_rows
+                .extend(tokens.iter().enumerate().map(|(i, &t)| (self.active_lane, pos0 + i, t)));
+        }
         let fwd_res = self.rows_forward(tokens, crate::prefill::RowsMode::Verify { pos0, greedy }, true);
         self.verify_rescue_active = false;
         fwd_res?;
@@ -3079,16 +3210,18 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.tide.scheduler.clear_step_rescued();
         }
         self.verify_rescue_active = use_verify_rescue;
-        let mut map_rows = Vec::with_capacity(m);
+        self.map_batch_rows.clear();
+        let record_map = self.gguf_experts.is_none() || is_expert_map_active();
         let mut lanes = Vec::with_capacity(m);
         for sl in slices {
             for i in 0..sl.width {
                 let r = sl.row_off + i;
-                map_rows.push((sl.lane, sl.pos0 + i, tokens[r]));
+                if record_map {
+                    self.map_batch_rows.push((sl.lane, sl.pos0 + i, tokens[r]));
+                }
                 lanes.push(sl.lane);
             }
         }
-        self.map_batch_rows = map_rows;
         let fwd_res = self.rows_forward(
             tokens,
             crate::prefill::RowsMode::VerifyBatch { slices, greedy },
@@ -3199,7 +3332,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         let v = f32::from_bits(word(val_base + r * FILTER_CAP + j));
                         cands.push((id, v * inv_t));
                     }
-                    return Ok(finalize_probs(cands, p.top_k.clamp(1, vocab), p.top_p));
+                    return Ok(finalize_probs(cands, effective_top_k(p.top_k, vocab), p.top_p, p.min_p));
                 }
                 let mut row = vec![0.0f32; vocab];
                 let bytes: &mut [u8] = unsafe {
@@ -3395,7 +3528,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                         let v = f32::from_bits(word(val_base + r * FILTER_CAP + j));
                         cands.push((id, v * inv_t));
                     }
-                    Ok(finalize_probs(cands, params.top_k.clamp(1, vocab), params.top_p))
+                    Ok(finalize_probs(cands, effective_top_k(params.top_k, vocab), params.top_p, params.min_p))
                 } else {
                     // Rare overflow (> 256 tokens within 20*T of max): read just this single row.
                     let mut row = vec![0.0f32; vocab];
@@ -3572,15 +3705,21 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if m == 0 {
             return Ok(());
         }
+        let gguf = self.gguf_experts.is_some();
+        if gguf && !is_expert_map_active() {
+            self.batch_rows_run = 0;
+            self.map_batch_rows.clear();
+            return Ok(());
+        }
         let n_log = self.layer_states.len();
         let log = self.batch_route_log.expect("batch route log");
         let mut bytes = vec![0u8; n_log * MAX_BATCH_ROWS * 64];
         self.backend.memcpy_d2h_sync(&mut bytes, log, 0, self.tide.compute_stream)?;
-        let word = |i: usize| u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
-        let run = std::mem::take(&mut self.batch_rows_run).max(m);
-        self.dev_rounds += 1;
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         {
-            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let rows = std::mem::take(&mut self.map_batch_rows);
             for (r, &(lane, pos, tok)) in rows.iter().enumerate().take(m) {
                 if (mask & (1u64 << r)) == 0 {
@@ -3590,6 +3729,20 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 self.routes.push(lane, pos, tok, 8, picks);
             }
         }
+        let mut committed = 0u64;
+        for r in 0..m {
+            if (mask & (1u64 << r)) != 0 {
+                committed += 1;
+            }
+        }
+        if gguf {
+            self.batch_rows_run = 0;
+            self.tokens_decoded += committed;
+            return Ok(());
+        }
+        let word = |i: usize| words[i];
+        let run = std::mem::take(&mut self.batch_rows_run).max(m);
+        self.dev_rounds += 1;
         for il in 0..n_log {
             let (phys, _) = crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16));
             let mut seen: Vec<u16> = Vec::with_capacity(64);
@@ -3604,12 +3757,6 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.dev_unique_resident += seen.len() as u64;
         }
         let rescued = std::mem::take(&mut self.verify_rescued);
-        let mut committed = 0u64;
-        for r in 0..m {
-            if (mask & (1u64 << r)) != 0 {
-                committed += 1;
-            }
-        }
         for il in 0..n_log {
             let (phys, _) = crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16));
             for r in 0..m {
@@ -3654,14 +3801,23 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     }
 
     /// Rank-64 cross-pass controllers (`inkling2.cpp:241-249`) for up to 4 inputs at once:
-    /// `(out, cur, msg, controller)`. Down / gain+forget projections are batched launches.
-    fn run_controls(&self, items: &[(DeviceBuf, DeviceBuf, DeviceBuf, &LoopControllerGpu)], s: Stream) -> Result<()> {
+    /// `(out, cur, msg, controller)`, optionally fused with post-controller RMSNorm `(norm_w, norm_out)`.
+    /// Uses `ctrl_prep_multi` + batched `gemv_multi` + `ctrl_apply_norm_multi` (eliminates 192 launches/tok).
+    fn run_controls(
+        &self,
+        items: &[(DeviceBuf, DeviceBuf, DeviceBuf, &LoopControllerGpu)],
+        norms: Option<&[(DeviceBuf, DeviceBuf)]>,
+        s: Stream,
+    ) -> Result<()> {
         let h = self.cfg.hidden_size;
         let r = self.cfg.loop_gate_rank;
         let sl = |buf: DeviceBuf, i: usize, n: usize| buf.slice(i * n * 4, n * 4);
-        for (i, (_, cur, msg, _)) in items.iter().enumerate() {
-            self.backend.loop_control_prep_rows(sl(self.scratch.ctrl_prep, i, 2 * h), *cur, *msg, h, self.cfg.rms_norm_eps, 1, s)?;
-        }
+        let prep: Vec<(DeviceBuf, DeviceBuf, DeviceBuf)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (_, cur, msg, _))| (sl(self.scratch.ctrl_prep, i, 2 * h), *cur, *msg))
+            .collect();
+        self.backend.ctrl_prep_multi(&prep, h, self.cfg.rms_norm_eps, 1, s)?;
         let downs: Vec<GemvSegment> = items
             .iter()
             .enumerate()
@@ -3674,10 +3830,21 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             gf.push(self.seg(&c.forget, sl(self.scratch.ctrl_gate, i, r), sl(self.scratch.ctrl_forget, i, h)));
         }
         self.backend.gemv_multi(&gf, s)?;
-        for (i, (out, cur, msg, _)) in items.iter().enumerate() {
-            self.backend.loop_control_apply(*out, *cur, *msg, sl(self.scratch.ctrl_gain, i, h), sl(self.scratch.ctrl_forget, i, h), h, s)?;
-        }
-        Ok(())
+        let ap: Vec<_> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (out, cur, msg, _))| {
+                (
+                    *out,
+                    *cur,
+                    *msg,
+                    sl(self.scratch.ctrl_gain, i, h),
+                    sl(self.scratch.ctrl_forget, i, h),
+                    norms.and_then(|ns| ns.get(i).copied()),
+                )
+            })
+            .collect();
+        self.backend.ctrl_apply_norm_multi(&ap, h, self.cfg.rms_norm_eps, 1, s)
     }
 
     #[inline]
@@ -3713,7 +3880,6 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let s = self.tide.compute_stream;
         let h = self.cfg.hidden_size;
         let h_bytes = h * 4;
-        let q_dim = self.cfg.num_attention_heads * self.cfg.head_dim;
         let eps = self.cfg.rms_norm_eps;
 
         self.backend.seg_mark("pre_attn(mix,ctrl,norm)", s);
@@ -3762,8 +3928,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             )
         };
 
-        // 2. Cross-Pass Loop Controllers for Q, K, V (pass > 0)
-        let (in0, in1, in2) = if let Some(msgs) = messages {
+        // 2./3. Cross-Pass Loop Controllers + Input Norms (fused via ctrl_apply_norm_multi on pass > 0)
+        let (nq, nk, nv) = if let Some(msgs) = messages {
             let ctrls = layer
                 .controllers
                 .as_ref()
@@ -3771,53 +3937,32 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let c0 = self.scratch.ctrl_qkv.slice(0, h_bytes);
             let c1 = self.scratch.ctrl_qkv.slice(h_bytes, h_bytes);
             let c2 = self.scratch.ctrl_qkv.slice(2 * h_bytes, h_bytes);
+            let n0 = self.scratch.norm_qkv.slice(0, h_bytes);
+            let n1 = self.scratch.norm_qkv.slice(h_bytes, h_bytes);
+            let n2 = self.scratch.norm_qkv.slice(2 * h_bytes, h_bytes);
+            let (nw0, nw1, nw2) = if is_local {
+                let w = layer.attn_norm.expect("local layer attn_norm");
+                (w, w, w)
+            } else {
+                (layer.q_input_norm.unwrap(), layer.k_input_norm.unwrap(), layer.v_input_norm.unwrap())
+            };
             self.run_controls(
                 &[
                     (c0, in0, msgs.slice(0, h_bytes), &ctrls[0]),
                     (c1, in1, msgs.slice(h_bytes, h_bytes), &ctrls[1]),
                     (c2, in2, msgs.slice(2 * h_bytes, h_bytes), &ctrls[2]),
                 ],
+                Some(&[(nw0, n0), (nw1, n1), (nw2, n2)]),
                 s,
             )?;
-            (c0, c1, c2)
+            (n0, n1, n2)
         } else {
-            (in0, in1, in2)
-        };
-
-        // 3. Attention Input Norms (`inkling2.cpp:313-324`); already fused above without controllers.
-        let (nq, nk, nv) = if !has_msg {
             let n0 = self.scratch.norm_qkv.slice(0, h_bytes);
             if is_local {
                 (n0, n0, n0)
             } else {
                 (n0, self.scratch.norm_qkv.slice(h_bytes, h_bytes), self.scratch.norm_qkv.slice(2 * h_bytes, h_bytes))
             }
-        } else if is_local {
-            let norm_w = layer.attn_norm.expect("local layer attn_norm");
-            if has_msg {
-                let n0 = self.scratch.norm_qkv.slice(0, h_bytes);
-                let n1 = self.scratch.norm_qkv.slice(h_bytes, h_bytes);
-                let n2 = self.scratch.norm_qkv.slice(2 * h_bytes, h_bytes);
-                self.backend.rms_norm(n0, in0, norm_w, 1, h, eps, s)?;
-                self.backend.rms_norm(n1, in1, norm_w, 1, h, eps, s)?;
-                self.backend.rms_norm(n2, in2, norm_w, 1, h, eps, s)?;
-                (n0, n1, n2)
-            } else {
-                let n0 = self.scratch.norm_qkv.slice(0, h_bytes);
-                self.backend.rms_norm(n0, in0, norm_w, 1, h, eps, s)?;
-                (n0, n0, n0)
-            }
-        } else {
-            let n0 = self.scratch.norm_qkv.slice(0, h_bytes);
-            let n1 = self.scratch.norm_qkv.slice(h_bytes, h_bytes);
-            let n2 = self.scratch.norm_qkv.slice(2 * h_bytes, h_bytes);
-            self.backend
-                .rms_norm(n0, in0, layer.q_input_norm.unwrap(), 1, h, eps, s)?;
-            self.backend
-                .rms_norm(n1, in1, layer.k_input_norm.unwrap(), 1, h, eps, s)?;
-            self.backend
-                .rms_norm(n2, in2, layer.v_input_norm.unwrap(), 1, h, eps, s)?;
-            (n0, n1, n2)
         };
         let dt_rc = self.prof_end(t_rc, s);
         if self.profile_enabled { self.profile.res_and_ctrl_ms += dt_rc; }
@@ -3836,13 +3981,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.seg(&layer.wv, nv, self.scratch.v_raw),
             self.seg(&layer.wr, nq, self.scratch.r),
             self.seg(&layer.gate_attn, nq, self.scratch.gate_out),
-            GemvSegment { w: layer.attn_sink, row_scales: None, x: nq, y: self.scratch.sinks, n_rows: nh, k_cols: h, is_bf16: false },
+            GemvSegment { w: layer.attn_sink, row_scales: None, x: nq, y: self.scratch.sinks, n_rows: nh, k_cols: h, is_bf16: false, is_swz: false },
         ];
         if let Some(w) = layer.k_sconv_dyn_proj {
-            segs.push(GemvSegment { w, row_scales: None, x: nk, y: self.scratch.k_dyn, n_rows: taps, k_cols: h, is_bf16: false });
+            segs.push(GemvSegment { w, row_scales: None, x: nk, y: self.scratch.k_dyn, n_rows: taps, k_cols: h, is_bf16: false, is_swz: false });
         }
         if let Some(w) = layer.v_sconv_dyn_proj {
-            segs.push(GemvSegment { w, row_scales: None, x: nv, y: self.scratch.v_dyn, n_rows: taps, k_cols: h, is_bf16: false });
+            segs.push(GemvSegment { w, row_scales: None, x: nv, y: self.scratch.v_dyn, n_rows: taps, k_cols: h, is_bf16: false, is_swz: false });
         }
         self.backend.gemv_multi(&segs, s)?;
         let dt_ap = self.prof_end(t_ap, s);
@@ -3931,24 +4076,18 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 inv_sqrt_d: 1.0 / (self.cfg.head_dim as f32).sqrt(),
                 window: if is_local { st.window } else { 0 },
                 v_q4: st.v_q4,
+                gate: Some(self.scratch.gate_out),
             },
             s,
         )?;
         let dt_fa = self.prof_end(t_fa, s);
         if self.profile_enabled { self.profile.flash_attn_ms += dt_fa; }
 
-        // 7. Output Gate + Wo + Post-Attention Short Conv
+        // 7. Wo + Post-Attention Short Conv (output gate already fused into flash_decode_fp8_reduce)
         self.backend.seg_mark("gate,wo,sconv,mlp_mix,norm", s);
         let t_ao = self.prof_mark(s);
         let layer = &self.dense.layers[ip];
         let st = &self.layer_states[il];
-        self.backend.gate_attn_sigmoid_mul(
-            self.scratch.attn_out,
-            self.scratch.attn_out,
-            self.scratch.gate_out,
-            q_dim,
-            s,
-        )?;
         self.fp8_mm(self.scratch.o_raw, self.scratch.attn_out, &layer.wo, s)?;
         // 8./9. Attention short conv + block residual boundary (`inkling2.cpp:381-388`) + ffn_inp
         // copy + MLP residual mix (+ MLP norm without a controller): one fused launch.
@@ -3978,9 +4117,11 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         if let Some(msgs) = messages {
             let ctrls = layer.controllers.as_ref().unwrap();
-            self.run_controls(&[(self.scratch.moe_ctrl, self.scratch.moe_in, msgs.slice(3 * h_bytes, h_bytes), &ctrls[3])], s)?;
-            self.backend
-                .rms_norm(self.scratch.moe_norm, self.scratch.moe_ctrl, layer.mlp_norm, 1, h, eps, s)?;
+            self.run_controls(
+                &[(self.scratch.moe_ctrl, self.scratch.moe_in, msgs.slice(3 * h_bytes, h_bytes), &ctrls[3])],
+                Some(&[(layer.mlp_norm, self.scratch.moe_norm)]),
+                s,
+            )?;
         }
         let dt_ao = self.prof_end(t_ao, s);
         if self.profile_enabled { self.profile.attn_out_ms += dt_ao; }
@@ -4012,7 +4153,69 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             s,
         )?;
 
-        // TideLM Adaptive Expert Dispatch:
+        // TideLM Adaptive Expert Dispatch or 100%-VRAM GGUF MoE Dispatch
+        if self.gguf_experts.is_some() {
+            if let Some(d) = self.dump.as_mut() {
+                let mut rb = [0u8; 64];
+                self.backend.memcpy_d2h_sync(&mut rb, route_row, 0, s)?;
+                for k in 0..8 {
+                    d.routes[il * 8 + k] =
+                        u32::from_le_bytes(rb[k * 4..(k + 1) * 4].try_into().unwrap());
+                }
+            }
+            let dt_rt = self.prof_end(t_rt, s);
+            if self.profile_enabled {
+                self.profile.router_d2h_ms += dt_rt.max(0.0);
+            }
+
+            self.backend.seg_mark(if self.cfg.is_loop_core_layer(ip) { "moe(loop core)" } else { "moe(prelude/coda)" }, s);
+            let t_moe = self.prof_mark(s);
+            let gguf = self.gguf_experts.as_ref().unwrap();
+            let meta = &gguf.layers[ip];
+            let n_exp = self.cfg.n_routed_experts;
+            let w13_layer = gguf.vram_pool.slice(meta.gate_up_pool_offset, n_exp * meta.gate_up_expert_bytes);
+            let w2_layer = gguf.vram_pool.slice(meta.down_pool_offset, n_exp * meta.down_expert_bytes);
+            self.backend.gguf_moe_decode_experts(
+                self.scratch.moe_mid,
+                self.scratch.moe_tmp,
+                self.scratch.moe_norm,
+                w13_layer,
+                meta.gate_up_scales,
+                w2_layer,
+                meta.down_scales,
+                topk_ids,
+                meta.gate_up_type,
+                meta.gate_up_expert_bytes,
+                meta.down_type,
+                meta.down_expert_bytes,
+                h,
+                self.cfg.intermediate_size,
+                self.cfg.num_experts_per_tok,
+                s,
+            )?;
+            let st = &self.layer_states[il];
+            self.backend.gguf_moe_decode_post(
+                self.scratch.cur,
+                self.scratch.moe_tmp,
+                topk_weights,
+                self.cfg.num_experts_per_tok,
+                Some((st.sconv_mlp, self.dense.layers[ip].mlp_sconv, self.scratch.ffn_inp)),
+                h,
+                s,
+            )?;
+            let dt_moe = self.prof_end(t_moe, s);
+            if self.profile_enabled { self.profile.moe_ms += dt_moe; }
+            if self.dump.is_some() {
+                let mut hb = vec![0u8; h * 4];
+                self.backend.memcpy_d2h_sync(&mut hb, self.scratch.cur, 0, s)?;
+                let d = self.dump.as_mut().unwrap();
+                for (i, c) in hb.chunks_exact(4).enumerate() {
+                    d.hidden[il * h + i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+            return Ok(());
+        }
+
         // Zero-sync fast path when all 128 experts of this physical layer are already VRAM-resident!
         let phys_id = PhysicalLayerId(ip as u16);
         let fully_resident = self.tide.scheduler.is_layer_fully_resident_vram(phys_id);
@@ -4511,8 +4714,13 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
         // Async routing-log readback (consumed at the next token boundary).
         // Routing log is read back at the next token boundary (stream idle by then).
-        self.route_log_inflight = true;
-        self.route_log_is_prefill = is_prefill;
+        // In GGUF mode, only read back single-step routes while the Expert Map UI is actively polling.
+        if self.gguf_experts.is_none() || (!is_prefill && is_expert_map_active()) {
+            self.route_log_inflight = true;
+            self.route_log_is_prefill = is_prefill;
+        } else {
+            self.map_last_tok = None;
+        }
 
         if !need_logits {
             if self.dump.is_some() {
@@ -4633,61 +4841,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.backend
             .memcpy_d2h_sync(logits_bytes, logits_buf, 0, s)?;
 
-        if (params.repetition_penalty - 1.0).abs() > 1e-6 {
-            for &t in recent_tokens {
-                if (t as usize) < vocab {
-                    let v = &mut logits[t as usize];
-                    if *v > 0.0 {
-                        *v /= params.repetition_penalty;
-                    } else {
-                        *v *= params.repetition_penalty;
-                    }
-                }
-            }
-        }
-
-        if params.temperature <= 0.0 {
-            let mut best_i = 0usize;
-            let mut best_v = f32::NEG_INFINITY;
-            for (i, &v) in logits.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
-                    best_i = i;
-                }
-            }
-            return Ok(best_i as u32);
-        }
-
-        let inv_t = 1.0 / params.temperature;
-        let mut indexed: Vec<(u32, f32)> = logits
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as u32, v * inv_t))
-            .collect();
-        let k = params.top_k.clamp(1, vocab);
-        indexed.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        indexed.truncate(k);
-        indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let max_l = indexed[0].1;
-        let mut sum = 0.0f32;
-        for (_, v) in &mut indexed {
-            *v = (*v - max_l).exp();
-            sum += *v;
-        }
-        let inv_sum = 1.0 / sum.max(1e-12);
-        let mut cum = 0.0f32;
-        let mut cut = indexed.len();
-        for (i, (_, p)) in indexed.iter_mut().enumerate() {
-            *p *= inv_sum;
-            cum += *p;
-            if cum >= params.top_p {
-                cut = i + 1;
-                break;
-            }
-        }
-        indexed.truncate(cut);
-        let renorm: f32 = indexed.iter().map(|(_, p)| *p).sum();
+        let filtered = row_target_probs(&mut logits, params, recent_tokens, &[]);
 
         // xorshift64*
         self.rng_state ^= self.rng_state >> 12;
@@ -4695,21 +4849,22 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         self.rng_state ^= self.rng_state >> 27;
         let u = ((self.rng_state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32)
             / ((1u32 << 24) as f32);
-        let target = u * renorm;
-        let mut acc = 0.0f32;
-        for &(id, p) in &indexed {
-            acc += p;
-            if acc >= target {
-                return Ok(id);
-            }
-        }
-        Ok(indexed[0].0)
+        Ok(filtered.iter().scan(0.0f32, |acc, &(id, p)| { *acc += p; Some((id, *acc)) })
+            .find(|&(_, c)| c >= u)
+            .map(|(id, _)| id)
+            .unwrap_or(filtered[0].0))
     }
 }
 
 impl<B: ComputeBackend> Drop for Inkling2Engine<B> {
     fn drop(&mut self) {
         let _ = self.backend.sync_stream(self.tide.compute_stream);
+        if let Some(p) = self.snap_stage.take() {
+            let _ = self.backend.free_pinned(p);
+        }
+        if let Some(g) = self.gguf_experts.take() {
+            let _ = g.free();
+        }
         if let Some(pf) = self.pf.take() {
             pf.free(&*self.backend);
         }
@@ -4754,7 +4909,16 @@ const FILTER_CAP: usize = 256;
 const ARGMAX_FILTER_BUF_BYTES: usize =
     (MAX_BATCH_ROWS * 40 + MAX_BATCH_ROWS + 2 * MAX_BATCH_ROWS * FILTER_CAP) * 4;
 
-fn finalize_probs(mut indexed: Vec<(u32, f32)>, k: usize, top_p: f32) -> Vec<(u32, f32)> {
+#[inline]
+fn effective_top_k(top_k: usize, vocab: usize) -> usize {
+    if top_k == 0 {
+        vocab
+    } else {
+        top_k.clamp(1, vocab)
+    }
+}
+
+fn finalize_probs(mut indexed: Vec<(u32, f32)>, k: usize, top_p: f32, min_p: f32) -> Vec<(u32, f32)> {
     if indexed.len() > k {
         indexed.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
         indexed.truncate(k);
@@ -4768,11 +4932,18 @@ fn finalize_probs(mut indexed: Vec<(u32, f32)>, k: usize, top_p: f32) -> Vec<(u3
         sum += *v;
     }
     let inv_sum = 1.0 / sum.max(1e-12);
+    for (_, p) in &mut indexed {
+        *p *= inv_sum;
+    }
+    if min_p > 0.0 && indexed.len() > 1 {
+        let min_cut = min_p * indexed[0].1;
+        let keep = indexed.iter().take_while(|&&(_, p)| p >= min_cut).count().max(1);
+        indexed.truncate(keep);
+    }
     let mut cum = 0.0f32;
     let mut cut = indexed.len();
-    for (i, (_, p)) in indexed.iter_mut().enumerate() {
-        *p *= inv_sum;
-        cum += *p;
+    for (i, &(_, p)) in indexed.iter().enumerate() {
+        cum += p;
         if cum >= top_p {
             cut = i + 1;
             break;
@@ -4826,7 +4997,7 @@ fn row_target_probs(
     }
 
     let inv_t = 1.0 / params.temperature;
-    let k = params.top_k.clamp(1, vocab);
+    let k = effective_top_k(params.top_k, vocab);
     let mut max_raw = f32::NEG_INFINITY;
     for &v in logits.iter() {
         if v > max_raw {
@@ -4841,14 +5012,14 @@ fn row_target_probs(
             indexed.push((i as u32, v * inv_t));
         }
     }
-    if indexed.len() < k {
+    if indexed.len() < k && indexed.len() < vocab {
         indexed.clear();
         indexed.reserve(vocab);
         for (i, &v) in logits.iter().enumerate() {
             indexed.push((i as u32, v * inv_t));
         }
     }
-    finalize_probs(indexed, k, params.top_p)
+    finalize_probs(indexed, k, params.top_p, params.min_p)
 }
 
 fn sample_from_probs(probs: &[(u32, f32)], rng: &mut u64) -> u32 {
@@ -4955,6 +5126,7 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 4,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             seed: 42,
         };
@@ -4995,6 +5167,7 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 4,
+            min_p: 0.0,
             repetition_penalty: 1.0,
             seed: 42,
         };
@@ -5031,5 +5204,51 @@ mod tests {
                 "tok={i}: empirical={empirical:.4} vs expected={expected:.4}"
             );
         }
+    }
+
+    #[test]
+    fn sampling_top_k_zero_and_min_p_match_spec() {
+        let base_logits = [2.0f32, 1.5, 1.0, -0.5, -2.0, -4.0];
+        let vocab = base_logits.len();
+
+        // top_k = 0 must include all vocab tokens (never clamp to k = 1 greedy).
+        let p_k0 = SamplingParams { temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.0, repetition_penalty: 1.0, seed: 1 };
+        let probs_k0 = row_target_probs(&mut base_logits.clone(), &p_k0, &[], &[]);
+        assert_eq!(probs_k0.len(), vocab);
+        assert!(probs_k0[1].1 > 0.20, "top_k=0 collapsed unexpectedly: {probs_k0:?}");
+
+        // min_p = 0.2 drops any token with p < 0.2 * p_max while keeping top candidates.
+        let p_minp = SamplingParams { temperature: 1.0, top_p: 1.0, top_k: 0, min_p: 0.2, repetition_penalty: 1.0, seed: 1 };
+        let probs_minp = row_target_probs(&mut base_logits.clone(), &p_minp, &[], &[]);
+        assert_eq!(probs_minp.len(), 3, "expected [0,1,2] above 0.2 * p_max, got {probs_minp:?}");
+
+        // Rejection sampling with top_k=0 + min_p=0.05 reproduces row_target_probs exactly.
+        let p_mix = SamplingParams { temperature: 0.8, top_p: 0.95, top_k: 0, min_p: 0.05, repetition_penalty: 1.0, seed: 7 };
+        let expected = row_target_probs(&mut base_logits.clone(), &p_mix, &[], &[]);
+        let q_dists = vec![Some(vec![(0u32, 0.50f32), (1u32, 0.30), (2u32, 0.15), (3u32, 0.05)])];
+        let mut rng = 0xDEAD_BEEF_1234_5679u64;
+        let mut counts = vec![0usize; vocab];
+        let trials = 60_000usize;
+        let mut buf = vec![0.0f32; 2 * vocab];
+        for _ in 0..trials {
+            let draft = sample_from_probs(q_dists[0].as_ref().unwrap(), &mut rng);
+            buf[..vocab].copy_from_slice(&base_logits);
+            buf[vocab..].copy_from_slice(&base_logits);
+            let (acc, next_tok) = verify_sample_rows_with_q(&mut buf, vocab, &[99, draft], &q_dists, &p_mix, &[], &mut rng);
+            let emitted = if acc == 1 { draft } else { next_tok };
+            counts[emitted as usize] += 1;
+        }
+        for i in 0..vocab {
+            let exp = expected.iter().find(|&&(id, _)| id == i as u32).map(|&(_, p)| p).unwrap_or(0.0);
+            let emp = counts[i] as f32 / trials as f32;
+            assert!((emp - exp).abs() < 0.01, "tok={i}: emp={emp:.4} exp={exp:.4}");
+        }
+    }
+
+    #[test]
+    fn expert_map_poll_tracker_transitions_to_active() {
+        assert!(!is_expert_map_active());
+        mark_expert_map_polled();
+        assert!(is_expert_map_active());
     }
 }

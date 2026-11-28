@@ -147,7 +147,7 @@ pub(crate) fn quantize_f32_rows_to_fp8(src: &[f32], n_rows: usize, k_cols: usize
             *d = f32_to_fp8_e4m3fn(v * inv);
         }
     }
-    Fp8MatrixHost { n_rows, k_cols, data, row_scales, is_bf16: false }
+    Fp8MatrixHost { n_rows, k_cols, data, row_scales, is_bf16: false, is_q4_k: false }
 }
 
 impl<B: ComputeBackend> DSparkDrafter<B> {
@@ -445,8 +445,8 @@ impl<B: ComputeBackend> DSparkDrafter<B> {
                 let segs = [ly.k_ctx.seg(sc.ctx_c, sc.ctx_k), ly.v_ctx.seg(sc.ctx_c, sc.ctx_v)];
                 b.gemv_multi_rows(&segs, m, s)?;
             } else {
-                b.gemm_fp8_rows(sc.ctx_k, sc.ctx_c, ly.k_ctx.data, ly.k_ctx.row_scales, m, kvd, D, s)?;
-                b.gemm_fp8_rows(sc.ctx_v, sc.ctx_c, ly.v_ctx.data, ly.v_ctx.row_scales, m, kvd, D, s)?;
+                ly.k_ctx.gemm_rows(b, sc.ctx_k, sc.ctx_c, m, kvd, s)?;
+                ly.v_ctx.gemm_rows(b, sc.ctx_v, sc.ctx_c, m, kvd, s)?;
             }
             b.dspark_head_norm_rope(sc.ctx_k, ly.k_norm_ctx, HK, m, pos0, THETA, EPS, s)?;
             let pages = if ly.local { None } else { self.page_table };
@@ -510,8 +510,8 @@ impl<B: ComputeBackend> DSparkDrafter<B> {
         u.gemm_rows_decode(b, sc.base, hb, n, self.vocab, s)?;
         let toff = tap_row * D * 4;
         b.dspark_mix_rms(sc.frnn, taps.slice(toff, taps.size_bytes - toff), tap_stride, self.alpha[3], self.mk_norm, 1, D, EPS, s)?;
-        b.gemv_fp8(sc.frnn_proj, sc.frnn, self.rnn_w_frnn.data, self.rnn_w_frnn.row_scales, 3 * R, D, s)?;
-        b.gemm_fp8_rows_decode(sc.hb_proj, hb, self.rnn_w_h.data, self.rnn_w_h.row_scales, n, 3 * R, D, s)?;
+        self.rnn_w_frnn.gemv(b, sc.frnn_proj, sc.frnn, 3 * R, s)?;
+        self.rnn_w_h.gemm_rows_decode(b, sc.hb_proj, hb, n, 3 * R, s)?;
         b.zero_f32(sc.state, R, s)?;
         for i in 0..n {
             b.dspark_markov_step_fast(

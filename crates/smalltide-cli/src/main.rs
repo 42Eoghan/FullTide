@@ -4,6 +4,7 @@ mod image;
 mod prefix_cache;
 mod server;
 mod settings;
+mod webui;
 
 use smalltide_backend_cpu as cpu;
 use smalltide_backend_hip::{HipBackend, HipRuntime};
@@ -105,6 +106,42 @@ fn main() {
                 .unwrap_or(default_dir);
             run_load_test(Path::new(dir));
         }
+        Some("gguf-load-test") => {
+            let mut path: Option<String> = None;
+            let mut dense_bf16 = false;
+            for a in &args[2..] {
+                if a == "--bf16-dense" {
+                    dense_bf16 = true;
+                } else if !a.starts_with('-') && path.is_none() {
+                    path = Some(a.clone());
+                }
+            }
+            let p = path.unwrap_or_else(smalltide_io::gguf::locked_gguf_path);
+            run_gguf_load_test(Path::new(&p), dense_bf16);
+        }
+        Some("gguf-moe-microtest") => {
+            let mut path: Option<String> = None;
+            let mut do_bench = false;
+            for a in &args[2..] {
+                if a == "--bench" {
+                    do_bench = true;
+                } else if !a.starts_with('-') && path.is_none() {
+                    path = Some(a.clone());
+                }
+            }
+            let p = path.unwrap_or_else(smalltide_io::gguf::locked_gguf_path);
+            run_gguf_moe_microtest(Path::new(&p), do_bench);
+        }
+        Some("gguf-q4k-microtest") => {
+            let p = args
+                .get(2)
+                .cloned()
+                .unwrap_or_else(smalltide_io::gguf::locked_gguf_path);
+            run_gguf_q4k_microtest(Path::new(&p));
+        }
+        Some("gguf-probe") => {
+            run_gguf_probe(&args[2..]);
+        }
         Some("run") => {
             run_generate(&args[2..]);
         }
@@ -171,20 +208,25 @@ fn main() {
             run_inspect(Path::new(path), filter);
         }
         _ => {
-            println!("SmallTide CLI");
+            println!("FullTide CLI (based on SmallTide, MIT)");
             println!("Commands:");
             println!("  probe                         Probe AMD HIP GPU + Stage 1 H2D DMA microbenchmark");
             println!("  bench-gpu                     Verify GPU kernels vs CPU + benchmark BW / hipGraph / overlap");
             println!("  bench-nvme                    Run Stage 2 Win32 NO_BUFFERING random expert read benchmark");
             println!("  pack <in.safetensors> <out.stide>  Pack 3,072 experts into 4KB-aligned .stide store");
             println!("  load-test [model-dir]         Verify real tokenizer + FP8 dense load + Mode 1 Tide pre-prefill on GPU");
+            println!("  gguf-load-test [gguf] [--bf16-dense]  Load GGUF dense + 100%-VRAM 3,072-expert pool & probe GDDR6 BW");
+            println!("  gguf-moe-microtest [gguf]     Verify all 7 GGUF MoE quant kernels vs CPU dequant (T=1 & T=4)");
+            println!("  gguf-q4k-microtest [gguf]     Verify native Q4_K lm_head kernels vs CPU dequant & benchmark GDDR6 BW");
+            println!("  gguf-probe [gguf] [opts]      Replay golden C0 parity probes into artifacts/candidate.json");
             println!("  run -p <prompt> [-n N] [--temp T] [--effort E] [--raw]   Generate once (config: .env)");
-            println!("  serve [env-file]              Serve OpenAI API as inkling-2-mini (default: .env)");
+            println!("  serve [env-file] [--open]     Serve Web UI & OpenAI API as inkling-2-mini (default: .env / standby)");
             println!("  vram-probe                    Measure resident vs system-memory-backed VRAM");
             println!("  inspect <file.safetensors>    Inspect tensor names, dtypes, and shapes");
             println!("Options:");
             println!("  --env <path>, -e <path>       Load configuration from <path> (overrides .env and SMALLTIDE_ENV)");
-            println!("Configuration: .env in the working directory (or `serve <path>` / `--env <path>` / SMALLTIDE_ENV=path); see .env.headless.example & .env.monitor.example.");
+            println!("  --open                        Open the Web UI in the default browser (serve only)");
+            println!("Configuration: .env in the working directory (or `serve <path>` / `--env <path>` / SMALLTIDE_ENV=path); see .env.example.");
         }
     }
 }
@@ -746,6 +788,1307 @@ fn run_load_test(model_dir: &Path) {
     );
 }
 
+fn run_gguf_load_test(gguf_path: &Path, dense_bf16: bool) {
+    let cfg = Inkling2Config::default();
+    println!("=== SmallTide Q1 GGUF 100%-VRAM Load Test ===");
+    println!("GGUF: {}", gguf_path.display());
+
+    // 1. Parse GGUF + verify G1 tokenizer & G2 chat template
+    let t_open = Instant::now();
+    let gguf = smalltide_io::gguf::Gguf::open(gguf_path).expect("open GGUF");
+    let tok = smalltide_io::gguf_tokenizer::Tokenizer::from_gguf(&gguf).expect("G1 tokenizer");
+    let tmpl_src = gguf
+        .meta_str("tokenizer.chat_template")
+        .expect("tokenizer.chat_template");
+    let tmpl =
+        smalltide_io::gguf_chat::ChatTemplate::from_gguf_template(tmpl_src).expect("G2 template");
+    let msgs = smalltide_io::gguf_chat::json_to_value(
+        &serde_json::json!([{ "role": "user", "content": "Say hi in one word." }]),
+    );
+    let effort = smalltide_io::gguf_chat::json_to_value(&serde_json::json!("low"));
+    let rendered = tmpl
+        .render(&msgs, None, Some(&effort), true)
+        .expect("render chat");
+    let tok_ids = tok.tokenize(&rendered).expect("tokenize rendered");
+    println!(
+        "[GGUF+G1+G2] Parsed {} tensors ({:.3} GiB data) in {:.2}s | G1+G2 tokens={}",
+        gguf.tensors.len(),
+        gguf.total_data_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        t_open.elapsed().as_secs_f64(),
+        tok_ids.len()
+    );
+
+    // 2. Load dense weights into Host staging -> FP8/BF16 + Host BF16 embed
+    let t_dense = Instant::now();
+    let dense = Inkling2DenseHost::load_from_gguf(&cfg, &gguf, gguf_path, dense_bf16)
+        .expect("load dense from GGUF");
+    let dense_vram_gib = dense.total_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let embed_ram_mib = dense.embed_bf16.len() as f64 / (1024.0 * 1024.0);
+    let lm_fmt = if dense.unembed_fp8.is_q4_k {
+        "Q4_K"
+    } else if dense.unembed_fp8.is_bf16 {
+        "BF16"
+    } else {
+        "FP8"
+    };
+    let lm_mib = dense.unembed_fp8.byte_size() as f64 / (1024.0 * 1024.0);
+    println!(
+        "[Dense {}] Loaded 24 layers + lm_head({} {:.2} MiB) in {:.2}s | Dense VRAM = {:.3} GiB | Host embed = {:.1} MiB",
+        if dense_bf16 { "BF16" } else { "FP8" },
+        lm_fmt,
+        lm_mib,
+        t_dense.elapsed().as_secs_f64(),
+        dense_vram_gib,
+        embed_ram_mib
+    );
+
+    // 3. Init HIP + DXGI residency reservation (same WDDM setup as serve)
+    let backend = Arc::new(HipBackend::new_auto().expect("init HipBackend"));
+    #[cfg(windows)]
+    let _wddm_res = {
+        let a = smalltide_backend_hip::wddm::Adapter::open_amd();
+        if let Some(ref ad) = a {
+            if let Some(info) = ad.local_info() {
+                if info.available_for_reservation > 0 {
+                    let ok = ad.reserve_local(info.available_for_reservation);
+                    println!(
+                        "[WDDM DXGI] budget={:.2} GiB usage={:.2} GiB reserve({:.2} GiB)={}",
+                        info.budget as f64 / (1u64 << 30) as f64,
+                        info.current_usage as f64 / (1u64 << 30) as f64,
+                        info.available_for_reservation as f64 / (1u64 << 30) as f64,
+                        if ok { "ok" } else { "failed" }
+                    );
+                }
+            }
+        }
+        a
+    };
+    let info_before = backend.device_info().expect("device_info before");
+
+    let t_up_dense = Instant::now();
+    let _dense_gpu =
+        Inkling2DenseGpu::upload(backend.clone(), dense).expect("upload dense to VRAM");
+    let info_after_dense = backend.device_info().expect("device_info after dense");
+    println!(
+        "[Dense GPU] Uploaded in {:.2}s | VRAM free: {:.2} GiB / {:.2} GiB",
+        t_up_dense.elapsed().as_secs_f64(),
+        info_after_dense.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        info_after_dense.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+
+    // 4. Stream all 3,072 raw quantized MoE experts directly into one contiguous VRAM pool
+    let t_exp = Instant::now();
+    let expert_pool = smalltide_model_inkling2::gguf_experts::GgufExpertPool::upload_from_gguf(
+        backend.clone(),
+        &cfg,
+        &gguf,
+        gguf_path,
+    )
+    .expect("upload 3,072 GGUF experts to VRAM");
+    let info_after_exp = backend.device_info().expect("device_info after experts");
+    println!(
+        "[Experts Pool] Uploaded {}/{} experts ({:.3} GiB) in {:.2}s | VRAM free: {:.2} GiB / {:.2} GiB",
+        expert_pool.total_experts,
+        expert_pool.total_experts,
+        expert_pool.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        t_exp.elapsed().as_secs_f64(),
+        info_after_exp.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        info_after_exp.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+
+    for m in &expert_pool.layers {
+        println!(
+            "  blk.{:02}: gu={:<8} ({:7} B/exp @ +{:#010x}) | dn={:<8} ({:7} B/exp @ +{:#010x})",
+            m.layer,
+            m.gate_up_type_name,
+            m.gate_up_expert_bytes,
+            m.gate_up_pool_offset,
+            m.down_type_name,
+            m.down_expert_bytes,
+            m.down_pool_offset
+        );
+    }
+
+    // 5. Probe head & tail GDDR6 copy bandwidth to prove zero WDDM spill
+    let stream = backend
+        .create_stream(smalltide_core::QueueKind::Compute)
+        .expect("compute stream");
+    let (head_gbps, tail_gbps) = expert_pool
+        .probe_vram_bandwidth(stream)
+        .expect("probe vram bandwidth");
+    let _ = backend.destroy_stream(stream);
+    println!(
+        "[GDDR6 Residency Probe] head_bw={:.1} GB/s | tail_bw={:.1} GB/s | total_used={:.2} GiB | total_time={:.2}s",
+        head_gbps,
+        tail_gbps,
+        (info_before.free_vram_bytes.saturating_sub(info_after_exp.free_vram_bytes)) as f64
+            / (1024.0 * 1024.0 * 1024.0),
+        t_open.elapsed().as_secs_f64()
+    );
+    assert!(
+        head_gbps > 100.0 && tail_gbps > 100.0,
+        "VRAM spill detected! head={head_gbps:.1} GB/s, tail={tail_gbps:.1} GB/s"
+    );
+
+    let _ = expert_pool.free();
+    println!("Q1_GGUF_LOAD_TEST=PASS");
+}
+
+fn run_gguf_moe_microtest(gguf_path: &Path, do_bench: bool) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    println!("=== SmallTide Q2 GGUF MoE 7-Format GPU Microtest ===");
+    let gguf = smalltide_io::gguf::Gguf::open(gguf_path).expect("open GGUF");
+    let mut file = std::fs::File::open(gguf_path).expect("open GGUF file");
+    let by_name: std::collections::HashMap<&str, &smalltide_io::gguf::TensorInfo> =
+        gguf.tensors.iter().map(|t| (t.name.as_str(), t)).collect();
+
+    let hidden = 2304usize;
+    let inter = 1152usize;
+    let n_exp_total = 128usize;
+    let mut seen_pairs = std::collections::HashSet::new();
+    let mut test_layers = Vec::new();
+    for l in 0..24usize {
+        if let (Some(&gu_t), Some(&dn_t)) = (
+            by_name.get(format!("blk.{l}.ffn_gate_up_exps.weight").as_str()),
+            by_name.get(format!("blk.{l}.ffn_down_exps.weight").as_str()),
+        ) {
+            if seen_pairs.insert((gu_t.ggml_type, dn_t.ggml_type)) {
+                test_layers.push(l);
+            }
+        }
+    }
+    assert!(!test_layers.is_empty(), "no MoE layers found in GGUF");
+
+    let backend = Arc::new(HipBackend::new_auto().expect("init HipBackend"));
+    let stream = backend
+        .create_stream(smalltide_core::QueueKind::Compute)
+        .expect("compute stream");
+
+    let upload_bytes = |bytes: &[u8]| -> smalltide_core::DeviceBuf {
+        let dev = backend.alloc_device(bytes.len().max(4)).expect("alloc_device");
+        let st = backend.alloc_pinned(bytes.len().max(4)).expect("alloc_pinned");
+        unsafe {
+            let dst = backend.pinned_as_mut_slice(st).expect("pinned slice");
+            dst[..bytes.len()].copy_from_slice(bytes);
+        }
+        backend
+            .memcpy_h2d_async(dev, 0, st, 0, bytes.len(), stream)
+            .expect("h2d");
+        backend.sync_stream(stream).expect("sync");
+        let _ = backend.free_pinned(st);
+        dev
+    };
+    let upload_f32 = |v: &[f32]| -> smalltide_core::DeviceBuf {
+        let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        upload_bytes(b)
+    };
+    let upload_u32 = |v: &[u32]| -> smalltide_core::DeviceBuf {
+        let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        upload_bytes(b)
+    };
+    let download_f32 = |dev: smalltide_core::DeviceBuf, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        backend.memcpy_d2h_sync(&mut raw, dev, 0, stream).expect("d2h");
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    // Deterministic synthetic inputs for T=4 scalar + M=40 WMMA grouped (tests MG=1..4 & GPU grouping)
+    let rows = 40usize;
+    let x_host: Vec<f32> = (0..rows * hidden)
+        .map(|i| (((i * 37 + 13) % 200) as f32 - 100.0) * 0.005)
+        .collect();
+    let d_x = upload_f32(&x_host);
+    let d_x16 = backend.alloc_device(rows * hidden * 2).expect("x16");
+    let d_mid = backend.alloc_device(rows * 8 * inter * 4).expect("mid");
+    let d_tmp = backend.alloc_device(rows * 8 * hidden * 4).expect("tmp");
+    let d_out = backend.alloc_device(hidden * 4).expect("out");
+    let d_desc = backend.alloc_device(64 * 1024).expect("desc");
+
+    // T=1: top_k=2 -> experts [0, 1], weights [0.625, 0.375]
+    let top_k = 2usize;
+    let topk_ids_1 = [0u32, 1u32];
+    let topk_w_1 = [0.625f32, 0.375f32];
+    let d_ids_1 = upload_u32(&topk_ids_1);
+    let d_w_1 = upload_f32(&topk_w_1);
+
+    // T=4 grouped: 2 work items -> exp 0 (5 pairs), exp 1 (3 pairs) -> tests bm=4 and bm<4
+    // Pairs are row*8 + k_idx:
+    //   exp 0: row0.k0=0, row1.k0=8, row1.k1=9, row2.k0=16, row3.k1=25  (5 pairs)
+    //   exp 1: row0.k1=1, row2.k1=17, row3.k0=24                         (3 pairs)
+    let work_host: [u32; 8] = [0, 0, 5, 0, 1, 5, 3, 0];
+    let pairs_host: [u32; 8] = [0, 8, 9, 16, 25, 1, 17, 24];
+    let d_work = upload_u32(&work_host);
+    let d_pairs = upload_u32(&pairs_host);
+
+    // M=32 explicit WMMA grouped work items hitting ALL 4 MG branches:
+    //   wi0: exp 0, np=15 (MG=1)
+    //   wi1: exp 1, np=31 (MG=2)
+    //   wi2: exp 0, np=45 (MG=3)
+    //   wi3: exp 1, np=64 (MG=4)
+    // Total = 155 pairs drawn across rows 0..32
+    let mut wmma_pairs_explicit: Vec<u32> = Vec::with_capacity(155);
+    let mut wmma_exp_explicit: Vec<usize> = Vec::with_capacity(155);
+    let explicit_specs: [(u32, usize); 4] = [(0, 15), (1, 31), (0, 45), (1, 64)];
+    let mut wmma_work_explicit: Vec<u32> = Vec::with_capacity(16);
+    let mut next_pair_id = 0u32;
+    for &(exp, cnt) in &explicit_specs {
+        wmma_work_explicit.extend_from_slice(&[exp, wmma_pairs_explicit.len() as u32, cnt as u32, 0]);
+        for _ in 0..cnt {
+            wmma_pairs_explicit.push(next_pair_id);
+            wmma_exp_explicit.push(exp as usize);
+            next_pair_id += 1;
+        }
+    }
+    let d_work_wmma = upload_u32(&wmma_work_explicit);
+    let d_pairs_wmma = upload_u32(&wmma_pairs_explicit);
+
+    // M=40 GPU-side grouped route (320 pairs):
+    //   exp 0 gets 209 pairs (chunks: 64, 64, 64, 17 -> MG=4 & MG=2)
+    //   exp 1 gets 111 pairs (chunks: 64, 47 -> MG=4 & MG=3)
+    let mut route_host = vec![0u32; rows * 16];
+    let mut pair_exp_gpu = vec![0usize; rows * 8];
+    let mut exp0_rem = 209usize;
+    for r in 0..rows {
+        for k in 0..8 {
+            let e = if (r * 8 + k) % 3 != 0 && exp0_rem > 0 {
+                exp0_rem -= 1;
+                0u32
+            } else if exp0_rem > (rows * 8 - (r * 8 + k) - 1) {
+                exp0_rem -= 1;
+                0u32
+            } else {
+                1u32
+            };
+            route_host[r * 16 + k] = e;
+            route_host[r * 16 + 8 + k] = 0.125f32.to_bits();
+            pair_exp_gpu[r * 8 + k] = e as usize;
+        }
+    }
+    let d_route = upload_u32(&route_host);
+
+    let situ = |g: f32, u: f32| -> f32 {
+        let act = 4.0f32 * (g / 4.0f32).tanh() * (1.0f32 / (1.0f32 + (-g).exp()));
+        let upp = 25.0f32 * (u / 25.0f32).tanh();
+        act * upp
+    };
+
+    let t_gpu_total = Instant::now();
+
+    for &l in &test_layers {
+        let gu_t = by_name[format!("blk.{l}.ffn_gate_up_exps.weight").as_str()];
+        let dn_t = by_name[format!("blk.{l}.ffn_down_exps.weight").as_str()];
+        let gu_stride = (gu_t.bytes as usize) / n_exp_total;
+        let dn_stride = (dn_t.bytes as usize) / n_exp_total;
+
+        // Read first 2 experts (0 and 1) raw bytes from GGUF
+        let mut gu_raw = vec![0u8; 2 * gu_stride];
+        file.seek(SeekFrom::Start(gguf.data_start + gu_t.offset)).unwrap();
+        file.read_exact(&mut gu_raw).unwrap();
+        let mut dn_raw = vec![0u8; 2 * dn_stride];
+        file.seek(SeekFrom::Start(gguf.data_start + dn_t.offset)).unwrap();
+        file.read_exact(&mut dn_raw).unwrap();
+
+        let mut read_scale2 = |name: &str| -> Vec<f32> {
+            if let Some(&t) = by_name.get(name) {
+                let mut raw = vec![0u8; t.bytes as usize];
+                file.seek(SeekFrom::Start(gguf.data_start + t.offset)).unwrap();
+                file.read_exact(&mut raw).unwrap();
+                let all = smalltide_io::gguf_dequant::dequant(t.ggml_type, &raw, t.ne as usize).unwrap();
+                all[..2].to_vec()
+            } else {
+                vec![1.0f32, 1.0f32]
+            }
+        };
+        let gu_sc = read_scale2(&format!("blk.{l}.ffn_gate_up_exps.scale"));
+        let dn_sc = read_scale2(&format!("blk.{l}.ffn_down_exps.scale"));
+
+        let d_gu = upload_bytes(&gu_raw);
+        let d_dn = upload_bytes(&dn_raw);
+        let d_gusc = upload_f32(&gu_sc);
+        let d_dnsc = upload_f32(&dn_sc);
+
+        // CPU reference weights for experts 0 and 1
+        let gu_f32 = [
+            smalltide_io::gguf_dequant::dequant(gu_t.ggml_type, &gu_raw[..gu_stride], 2 * inter * hidden).unwrap(),
+            smalltide_io::gguf_dequant::dequant(gu_t.ggml_type, &gu_raw[gu_stride..], 2 * inter * hidden).unwrap(),
+        ];
+        let dn_f32 = [
+            smalltide_io::gguf_dequant::dequant(dn_t.ggml_type, &dn_raw[..dn_stride], hidden * inter).unwrap(),
+            smalltide_io::gguf_dequant::dequant(dn_t.ggml_type, &dn_raw[dn_stride..], hidden * inter).unwrap(),
+        ];
+
+        let cpu_pair = |row: usize, exp: usize| -> (Vec<f32>, Vec<f32>) {
+            let xr = &x_host[row * hidden..(row + 1) * hidden];
+            let mut mid = vec![0.0f32; inter];
+            for r in 0..inter {
+                let wg = &gu_f32[exp][r * hidden..(r + 1) * hidden];
+                let wu = &gu_f32[exp][(r + inter) * hidden..(r + inter + 1) * hidden];
+                let g: f32 = wg.iter().zip(xr).map(|(a, b)| a * b).sum::<f32>() * gu_sc[exp];
+                let u: f32 = wu.iter().zip(xr).map(|(a, b)| a * b).sum::<f32>() * gu_sc[exp];
+                mid[r] = situ(g, u);
+            }
+            let mut tmp = vec![0.0f32; hidden];
+            for h in 0..hidden {
+                let wd = &dn_f32[exp][h * inter..(h + 1) * inter];
+                tmp[h] = wd.iter().zip(&mid).map(|(a, b)| a * b).sum::<f32>() * dn_sc[exp];
+            }
+            (mid, tmp)
+        };
+
+        // --- T=1 Decode ---
+        let t1 = Instant::now();
+        backend
+            .gguf_moe_decode_experts(
+                d_mid, d_tmp, d_x, d_gu, d_gusc, d_dn, d_dnsc, d_ids_1,
+                gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride,
+                hidden, inter, top_k, stream,
+            )
+            .expect("gguf_moe_decode_experts");
+        backend
+            .gguf_moe_decode_post(d_out, d_tmp, d_w_1, top_k, None, hidden, stream)
+            .expect("gguf_moe_decode_post");
+        backend.sync_stream(stream).expect("sync");
+        let t1_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let gpu_mid1 = download_f32(d_mid, top_k * inter);
+        let gpu_tmp1 = download_f32(d_tmp, top_k * hidden);
+        let gpu_out1 = download_f32(d_out, hidden);
+        let (c_mid0, c_tmp0) = cpu_pair(0, 0);
+        let (c_mid1, c_tmp1) = cpu_pair(0, 1);
+        let mut c_out1 = vec![0.0f32; hidden];
+        for h in 0..hidden {
+            c_out1[h] = topk_w_1[0] * c_tmp0[h] + topk_w_1[1] * c_tmp1[h];
+        }
+        let err_t1_mid = max_abs_diff(&gpu_mid1[..inter], &c_mid0)
+            .max(max_abs_diff(&gpu_mid1[inter..], &c_mid1));
+        let err_t1_tmp = max_abs_diff(&gpu_tmp1[..hidden], &c_tmp0)
+            .max(max_abs_diff(&gpu_tmp1[hidden..], &c_tmp1));
+        let err_t1_out = max_abs_diff(&gpu_out1, &c_out1);
+
+        // --- T=4 Grouped ---
+        let t4 = Instant::now();
+        backend
+            .gguf_moe_grouped(
+                d_mid, d_tmp, d_x, d_gu, d_gusc, d_dn, d_dnsc, d_work, d_pairs, 2,
+                gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride,
+                hidden, inter, stream,
+            )
+            .expect("gguf_moe_grouped");
+        backend.sync_stream(stream).expect("sync");
+        let t4_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+        let gpu_mid4 = download_f32(d_mid, 4 * 8 * inter);
+        let gpu_tmp4 = download_f32(d_tmp, 4 * 8 * hidden);
+        let mut err_t4_mid = 0.0f32;
+        let mut err_t4_tmp = 0.0f32;
+        for (idx, &pair) in pairs_host.iter().enumerate() {
+            let exp = if idx < 5 { 0 } else { 1 };
+            let row = (pair / 8) as usize;
+            let (cm, ct) = cpu_pair(row, exp);
+            let p = pair as usize;
+            err_t4_mid = err_t4_mid.max(max_abs_diff(&gpu_mid4[p * inter..(p + 1) * inter], &cm));
+            err_t4_tmp = err_t4_tmp.max(max_abs_diff(&gpu_tmp4[p * hidden..(p + 1) * hidden], &ct));
+        }
+
+        // --- WMMA Grouped (explicit MG=1..4: np=15,31,45,64 over 32 rows) ---
+        let tw1 = Instant::now();
+        backend
+            .gguf_moe_grouped_wmma(
+                d_mid, d_tmp, d_x, d_x16, d_gu, d_gusc, d_dn, d_dnsc,
+                d_work_wmma, d_pairs_wmma, 32, 4,
+                gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride,
+                hidden, inter, stream,
+            )
+            .expect("gguf_moe_grouped_wmma");
+        backend.sync_stream(stream).expect("sync");
+        let tw1_ms = tw1.elapsed().as_secs_f64() * 1000.0;
+
+        let gpu_tmp_wmma1 = download_f32(d_tmp, 32 * 8 * hidden);
+        // Precompute CPU reference for all 40 rows x 2 experts (reused by both WMMA checks)
+        let cpu_refs: Vec<[(Vec<f32>, Vec<f32>); 2]> = (0..rows)
+            .map(|r| [cpu_pair(r, 0), cpu_pair(r, 1)])
+            .collect();
+        let mut err_wmma1_tmp = 0.0f32;
+        for (idx, &pair) in wmma_pairs_explicit.iter().enumerate() {
+            let exp = wmma_exp_explicit[idx];
+            let row = (pair / 8) as usize;
+            let p = pair as usize;
+            err_wmma1_tmp = err_wmma1_tmp.max(max_abs_diff(
+                &gpu_tmp_wmma1[p * hidden..(p + 1) * hidden],
+                &cpu_refs[row][exp].1,
+            ));
+        }
+
+        // --- WMMA Grouped with GPU-side routing plan (M=40, 320 pairs, zero host sync) ---
+        let tw2 = Instant::now();
+        backend
+            .gguf_moe_grouped_wmma_gpu_plan(
+                d_mid, d_tmp, d_x, d_x16, d_route, d_desc,
+                d_gu, d_gusc, d_dn, d_dnsc, rows,
+                gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride,
+                hidden, inter, stream,
+            )
+            .expect("gguf_moe_grouped_wmma_gpu_plan");
+        backend.sync_stream(stream).expect("sync");
+        let tw2_ms = tw2.elapsed().as_secs_f64() * 1000.0;
+
+        let gpu_tmp_wmma2 = download_f32(d_tmp, rows * 8 * hidden);
+        let mut err_wmma2_tmp = 0.0f32;
+        for p in 0..rows * 8 {
+            let row = p / 8;
+            let exp = pair_exp_gpu[p];
+            err_wmma2_tmp = err_wmma2_tmp.max(max_abs_diff(
+                &gpu_tmp_wmma2[p * hidden..(p + 1) * hidden],
+                &cpu_refs[row][exp].1,
+            ));
+        }
+
+        println!(
+            "  blk.{:02} ({:<7} + {:<5}): T=1 {:.3} ms (mid={:.2e} tmp={:.2e} out={:.2e}) | T=4 {:.3} ms (mid={:.2e} tmp={:.2e}) | WMMA(MG1..4) {:.3} ms (tmp={:.2e}) | WMMA(GPU-grp M=40) {:.3} ms (tmp={:.2e})",
+            l,
+            smalltide_io::gguf::ggml_type_name(gu_t.ggml_type),
+            smalltide_io::gguf::ggml_type_name(dn_t.ggml_type),
+            t1_ms, err_t1_mid, err_t1_tmp, err_t1_out,
+            t4_ms, err_t4_mid, err_t4_tmp,
+            tw1_ms, err_wmma1_tmp,
+            tw2_ms, err_wmma2_tmp
+        );
+
+        assert!(err_t1_mid < 1e-3 && err_t1_tmp < 1e-3 && err_t1_out < 1e-3, "T=1 parity failed on blk.{l}");
+        assert!(err_t4_mid < 1e-3 && err_t4_tmp < 1e-3, "T=4 grouped parity failed on blk.{l}");
+        assert!(err_wmma1_tmp <= 5e-3, "WMMA MG1..4 parity failed on blk.{l}: err={err_wmma1_tmp:.3e}");
+        assert!(err_wmma2_tmp <= 5e-3, "WMMA GPU-grp M=40 parity failed on blk.{l}: err={err_wmma2_tmp:.3e}");
+
+        let _ = backend.free_device(d_gu);
+        let _ = backend.free_device(d_dn);
+        let _ = backend.free_device(d_gusc);
+        let _ = backend.free_device(d_dnsc);
+
+        if do_bench {
+            // Cold-GDDR6 T=1 top_k=8 benchmark rotating across 32 distinct experts (> 32 MB MALL)
+            let n_bench_exp = 32usize;
+            let mut gu_b = vec![0u8; n_bench_exp * gu_stride];
+            file.seek(SeekFrom::Start(gguf.data_start + gu_t.offset)).unwrap();
+            file.read_exact(&mut gu_b).unwrap();
+            let mut dn_b = vec![0u8; n_bench_exp * dn_stride];
+            file.seek(SeekFrom::Start(gguf.data_start + dn_t.offset)).unwrap();
+            file.read_exact(&mut dn_b).unwrap();
+            let sc_b = vec![1.0f32; n_bench_exp];
+            let d_gub = upload_bytes(&gu_b);
+            let d_dnb = upload_bytes(&dn_b);
+            let d_scb = upload_f32(&sc_b);
+            let d_ids_sets: Vec<_> = (0..4)
+                .map(|s| upload_u32(&(0..8u32).map(|k| (s * 8 + k) as u32).collect::<Vec<_>>()))
+                .collect();
+            let d_w8 = upload_f32(&[0.125f32; 8]);
+            // Warmup
+            for s in 0..4 {
+                backend.gguf_moe_decode_experts(
+                    d_mid, d_tmp, d_x, d_gub, d_scb, d_dnb, d_scb, d_ids_sets[s],
+                    gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride,
+                    hidden, inter, 8, stream,
+                ).unwrap();
+                backend.gguf_moe_decode_post(d_out, d_tmp, d_w8, 8, None, hidden, stream).unwrap();
+            }
+            backend.sync_stream(stream).unwrap();
+            let _ = backend.set_kernel_timing(true);
+            let _ = backend.take_kernel_times();
+            let iters = 32usize;
+            let tb = Instant::now();
+            for it in 0..iters {
+                let s = it & 3;
+                backend.gguf_moe_decode_experts(
+                    d_mid, d_tmp, d_x, d_gub, d_scb, d_dnb, d_scb, d_ids_sets[s],
+                    gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride,
+                    hidden, inter, 8, stream,
+                ).unwrap();
+                backend.gguf_moe_decode_post(d_out, d_tmp, d_w8, 8, None, hidden, stream).unwrap();
+            }
+            backend.sync_stream(stream).unwrap();
+            let wall_ms = tb.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let kt = backend.take_kernel_times();
+            let _ = backend.set_kernel_timing(false);
+            let find_ms = |n: &str| kt.iter().find(|x| x.0 == n).map(|x| x.2 / x.1.max(1) as f64).unwrap_or(0.0);
+            let w13_ms = find_ms("gguf_moe_w13_decode");
+            let w2_ms = find_ms("gguf_moe_w2_decode");
+            let post_ms = find_ms("gguf_moe_post_decode");
+            let w13_gbps = (8.0 * gu_stride as f64 / 1e9) / (w13_ms / 1000.0).max(1e-9);
+            let w2_gbps = (8.0 * dn_stride as f64 / 1e9) / (w2_ms / 1000.0).max(1e-9);
+            let tot_gbps = (8.0 * (gu_stride + dn_stride) as f64 / 1e9) / ((w13_ms + w2_ms + post_ms) / 1000.0).max(1e-9);
+            println!(
+                "    [T=1 k=8 cold] total={:.3}ms (wall {:.3}ms, {:.1} GB/s) | w13={:.3}ms ({:.1} GB/s) | w2={:.3}ms ({:.1} GB/s) | post={:.3}ms",
+                w13_ms + w2_ms + post_ms, wall_ms, tot_gbps, w13_ms, w13_gbps, w2_ms, w2_gbps, post_ms
+            );
+            for d in d_ids_sets { let _ = backend.free_device(d); }
+            let _ = backend.free_device(d_w8);
+            let _ = backend.free_device(d_gub);
+            let _ = backend.free_device(d_dnb);
+            let _ = backend.free_device(d_scb);
+        }
+    }
+
+    let gpu_elapsed = t_gpu_total.elapsed().as_secs_f64();
+    let _ = backend.free_device(d_x);
+    let _ = backend.free_device(d_x16);
+    let _ = backend.free_device(d_mid);
+    let _ = backend.free_device(d_tmp);
+    let _ = backend.free_device(d_out);
+    let _ = backend.free_device(d_desc);
+    let _ = backend.free_device(d_ids_1);
+    let _ = backend.free_device(d_w_1);
+    let _ = backend.free_device(d_work);
+    let _ = backend.free_device(d_pairs);
+    let _ = backend.free_device(d_work_wmma);
+    let _ = backend.free_device(d_pairs_wmma);
+    let _ = backend.free_device(d_route);
+
+    // Optional realistic M=512 (4096 pairs, 128 work items x np=32) 100%-GDDR6 perf microbench
+    // Uses ~100 MiB VRAM total so it is immune to WDDM desktop spill.
+    if std::env::var_os("SMALLTIDE_BENCH_PF512").is_some() {
+        println!("=== M=512 (4096 pairs, 128 experts x 32 pairs) 100%-GDDR6 Prefill MoE Bench ===");
+        let m512 = 512usize;
+        let n_exp_bench = 16usize; // 16 real experts (~38 MB) repeated 8x across 128 work items
+        let bx: Vec<f32> = (0..m512 * hidden).map(|i| ((i % 97) as f32 - 48.0) * 0.01).collect();
+        let db_x = upload_f32(&bx);
+        let db_x16 = backend.alloc_device(m512 * hidden * 2).expect("bx16");
+        let db_mid = backend.alloc_device(m512 * 8 * inter * 2).expect("bmid");
+        let db_tmp = backend.alloc_device(m512 * 8 * hidden * 4).expect("btmp");
+        let db_desc = backend.alloc_device(160 * 1024).expect("bdesc");
+        // Route: 512 rows x 8 experts -> each of 128 experts gets exactly 32 pairs (mapped mod 16 in work)
+        let mut b_work = Vec::with_capacity(128 * 4);
+        let mut b_pairs = Vec::with_capacity(m512 * 8);
+        for e in 0..128usize {
+            b_work.extend_from_slice(&[(e % n_exp_bench) as u32, (e * 32) as u32, 32u32, 0]);
+            for j in 0..32usize {
+                let row = (e * 32 + j) % m512;
+                let k = (e * 32 + j) / m512;
+                b_pairs.push((row * 8 + k) as u32);
+            }
+        }
+        let db_work = upload_u32(&b_work);
+        let db_pairs = upload_u32(&b_pairs);
+        let mut b_route = vec![0u32; m512 * 16];
+        for r in 0..m512 {
+            for k in 0..8 {
+                b_route[r * 16 + k] = ((r * 8 + k) % 128) as u32;
+                b_route[r * 16 + 8 + k] = 0.125f32.to_bits();
+            }
+        }
+        let db_route = upload_u32(&b_route);
+        let _ = backend.set_kernel_timing(true);
+        for &l in &test_layers {
+            let gu_t = by_name[format!("blk.{l}.ffn_gate_up_exps.weight").as_str()];
+            let dn_t = by_name[format!("blk.{l}.ffn_down_exps.weight").as_str()];
+            let gu_stride = (gu_t.bytes as usize) / n_exp_total;
+            let dn_stride = (dn_t.bytes as usize) / n_exp_total;
+            let mut gu_raw = vec![0u8; n_exp_bench * gu_stride];
+            file.seek(SeekFrom::Start(gguf.data_start + gu_t.offset)).unwrap();
+            file.read_exact(&mut gu_raw).unwrap();
+            let mut dn_raw = vec![0u8; n_exp_bench * dn_stride];
+            file.seek(SeekFrom::Start(gguf.data_start + dn_t.offset)).unwrap();
+            file.read_exact(&mut dn_raw).unwrap();
+            let ones = vec![1.0f32; n_exp_bench];
+            let d_gu = upload_bytes(&gu_raw);
+            let d_dn = upload_bytes(&dn_raw);
+            let d_sc = upload_f32(&ones);
+            // Warmup 2x, measure 5x
+            for _ in 0..2 {
+                backend.gguf_moe_grouped_wmma(
+                    db_mid, db_tmp, db_x, db_x16, d_gu, d_sc, d_dn, d_sc,
+                    db_work, db_pairs, m512, 128,
+                    gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride, hidden, inter, stream,
+                ).unwrap();
+            }
+            backend.sync_stream(stream).unwrap();
+            let _ = backend.take_kernel_times();
+            let iters = 5usize;
+            for _ in 0..iters {
+                backend.gguf_moe_grouped_wmma(
+                    db_mid, db_tmp, db_x, db_x16, d_gu, d_sc, d_dn, d_sc,
+                    db_work, db_pairs, m512, 128,
+                    gu_t.ggml_type, gu_stride, dn_t.ggml_type, dn_stride, hidden, inter, stream,
+                ).unwrap();
+            }
+            backend.sync_stream(stream).unwrap();
+            let kt = backend.take_kernel_times();
+            let mut w13_ms = 0.0;
+            let mut w2_ms = 0.0;
+            let mut f16_ms = 0.0;
+            for (name, cnt, ms) in &kt {
+                let avg = ms / (*cnt).max(1) as f64;
+                if name.contains("w13") { w13_ms = avg; }
+                else if name.contains("w2") { w2_ms = avg; }
+                else if name.contains("f32_to_f16") { f16_ms = avg; }
+            }
+            let gu_mb = (128 * gu_stride) as f64 / 1e6;
+            let dn_mb = (128 * dn_stride) as f64 / 1e6;
+            println!(
+                "  blk.{:02} ({:<7} {:5.1}MB + {:<5} {:5.1}MB): w13={:.3} ms ({:5.1} GB/s) | w2={:.3} ms ({:5.1} GB/s) | f16={:.3} ms | total={:.3} ms/layer",
+                l,
+                smalltide_io::gguf::ggml_type_name(gu_t.ggml_type), gu_mb,
+                smalltide_io::gguf::ggml_type_name(dn_t.ggml_type), dn_mb,
+                w13_ms, gu_mb / w13_ms.max(1e-6),
+                w2_ms, dn_mb / w2_ms.max(1e-6),
+                f16_ms,
+                w13_ms + w2_ms + f16_ms
+            );
+            let _ = backend.free_device(d_gu);
+            let _ = backend.free_device(d_dn);
+            let _ = backend.free_device(d_sc);
+        }
+        let _ = backend.set_kernel_timing(false);
+        let _ = backend.free_device(db_x);
+        let _ = backend.free_device(db_x16);
+        let _ = backend.free_device(db_mid);
+        let _ = backend.free_device(db_tmp);
+        let _ = backend.free_device(db_desc);
+        let _ = backend.free_device(db_work);
+        let _ = backend.free_device(db_pairs);
+        let _ = backend.free_device(db_route);
+    }
+
+    let _ = backend.destroy_stream(stream);
+    println!("Total microtest time (incl. CPU ref): {:.2}s", gpu_elapsed);
+    println!("Q2_GGUF_MOE_MICROTEST=PASS");
+}
+
+fn run_gguf_q4k_microtest(gguf_path: &Path) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    println!("=== SmallTide Q4 Native Q4_K lm_head GPU Microtest & BW Benchmark ===");
+    let gguf = smalltide_io::gguf::Gguf::open(gguf_path).expect("open GGUF");
+    let mut file = std::fs::File::open(gguf_path).expect("open GGUF file");
+    let out_t = gguf
+        .tensors
+        .iter()
+        .find(|t| t.name == "output.weight")
+        .expect("output.weight in GGUF");
+    assert_eq!(out_t.ggml_type, 12, "expected Q4_K (type 12) for output.weight, got {}", out_t.ggml_type);
+    let k_cols = out_t.dims[0] as usize;
+    let n_rows_full = out_t.dims[1] as usize;
+    let n_rows_unpadded = Inkling2Config::default().unpadded_vocab_size;
+    let row_bytes_q4k = (k_cols / 256) * 144;
+    assert_eq!(out_t.bytes as usize, n_rows_full * row_bytes_q4k);
+    println!(
+        "output.weight: Q4_K [n_rows={} (unpadded={}), k_cols={}] = {:.2} MiB (vs FP8 {:.2} MiB, saves {:.2} MiB VRAM)",
+        n_rows_full,
+        n_rows_unpadded,
+        k_cols,
+        out_t.bytes as f64 / (1024.0 * 1024.0),
+        (n_rows_full * k_cols + n_rows_full * 4) as f64 / (1024.0 * 1024.0),
+        ((n_rows_full * k_cols + n_rows_full * 4) - out_t.bytes as usize) as f64 / (1024.0 * 1024.0),
+    );
+
+    let backend = Arc::new(HipBackend::new_auto().expect("init HipBackend"));
+    let stream = backend
+        .create_stream(smalltide_core::QueueKind::Compute)
+        .expect("compute stream");
+
+    let upload_bytes = |bytes: &[u8]| -> smalltide_core::DeviceBuf {
+        let dev = backend.alloc_device(bytes.len().max(4)).expect("alloc_device");
+        let chunk = 64 * 1024 * 1024usize;
+        let st = backend.alloc_pinned(bytes.len().min(chunk).max(4)).expect("alloc_pinned");
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let take = (bytes.len() - off).min(st.size_bytes);
+            unsafe {
+                let dst = backend.pinned_as_mut_slice(st).expect("pinned slice");
+                dst[..take].copy_from_slice(&bytes[off..off + take]);
+            }
+            backend.memcpy_h2d_async(dev, off, st, 0, take, stream).expect("h2d");
+            backend.sync_stream(stream).expect("sync");
+            off += take;
+        }
+        let _ = backend.free_pinned(st);
+        dev
+    };
+    let upload_f32 = |v: &[f32]| -> smalltide_core::DeviceBuf {
+        let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        upload_bytes(b)
+    };
+    let download_f32 = |dev: smalltide_core::DeviceBuf, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        backend.memcpy_d2h_sync(&mut raw, dev, 0, stream).expect("d2h");
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    // --- 1. Accuracy check on 513 real GGUF rows (odd & non-multiple of 4/8!) ---
+    let n_check = 513usize;
+    let mut raw_check = vec![0u8; n_check * row_bytes_q4k];
+    file.seek(SeekFrom::Start(gguf.data_start + out_t.offset)).unwrap();
+    file.read_exact(&mut raw_check).unwrap();
+    let w_cpu = smalltide_io::gguf_dequant::dequant(12, &raw_check, n_check * k_cols).expect("dequant Q4_K");
+
+    let max_t = 12usize;
+    let x_host: Vec<f32> = (0..max_t * k_cols)
+        .map(|i| (((i * 37 + 13) % 200) as f32 - 100.0) * 0.005)
+        .collect();
+    let d_w_check = upload_bytes(&raw_check);
+    let d_x = upload_f32(&x_host);
+    let d_y = backend.alloc_device(max_t * n_check * 4).expect("alloc y");
+
+    // T=1 single-row kernel
+    backend.gemv_q4_k(d_y, d_x, d_w_check, n_check, k_cols, stream).expect("gemv_q4_k");
+    backend.sync_stream(stream).expect("sync");
+    let gpu_t1 = download_f32(d_y, n_check);
+    let mut cpu_t1 = vec![0.0f32; n_check];
+    for r in 0..n_check {
+        let wr = &w_cpu[r * k_cols..(r + 1) * k_cols];
+        cpu_t1[r] = wr.iter().zip(&x_host[..k_cols]).map(|(a, b)| a * b).sum();
+    }
+    let err_t1 = max_abs_diff(&gpu_t1, &cpu_t1);
+    println!("[Parity] real output.weight [513x{k_cols}] T=1 (gemv_q4_k)        max_abs_err = {:.2e}", err_t1);
+    assert!(err_t1 <= 1e-4, "gemv_q4_k T=1 parity failed: {err_t1}");
+
+    // T=1, 2, 4, 8, 12 batched rows kernel
+    for &t in &[1usize, 2, 4, 8, 12] {
+        backend.gemv_q4_k_rows(d_y, d_x, d_w_check, t, n_check, k_cols, stream).expect("gemv_q4_k_rows");
+        backend.sync_stream(stream).expect("sync");
+        let gpu_tr = download_f32(d_y, t * n_check);
+        let mut cpu_tr = vec![0.0f32; t * n_check];
+        for m in 0..t {
+            let xm = &x_host[m * k_cols..(m + 1) * k_cols];
+            for r in 0..n_check {
+                let wr = &w_cpu[r * k_cols..(r + 1) * k_cols];
+                cpu_tr[m * n_check + r] = wr.iter().zip(xm).map(|(a, b)| a * b).sum();
+            }
+        }
+        let err = max_abs_diff(&gpu_tr, &cpu_tr);
+        println!("[Parity] real output.weight [513x{k_cols}] T={:<2} (gemv_q4_k_rows)  max_abs_err = {:.2e}", t, err);
+        assert!(err <= 1e-4, "gemv_q4_k_rows T={t} parity failed: {err}");
+    }
+    let _ = backend.free_device(d_w_check);
+    let _ = backend.free_device(d_y);
+
+    // --- 2. Synthetic edge-case Q4_K parity (scales=0/63, negative d/dmin, j=0..7) ---
+    let n_syn = 17usize;
+    let k_syn = 512usize;
+    let mut raw_syn = vec![0u8; n_syn * (k_syn / 256) * 144];
+    for (bi, blk) in raw_syn.chunks_exact_mut(144).enumerate() {
+        // Alternate positive/negative d and dmin f16 values (realistic scale so dot ~ O(10))
+        let d_bits: u16 = if bi % 2 == 0 { 0x2000 } else { 0x9C00 }; // +2^-7 / -2^-8
+        let m_bits: u16 = if bi % 3 == 0 { 0x1C00 } else { 0x9800 }; // +2^-8 / -2^-9
+        blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
+        blk[2..4].copy_from_slice(&m_bits.to_le_bytes());
+        for s in 0..12 {
+            blk[4 + s] = match (bi + s) % 4 {
+                0 => 0xFF, // max 6-bit scale/min + high bits set
+                1 => 0x00, // zero
+                2 => 0xC5, // high bits 0b11 + low bits
+                _ => ((bi * 31 + s * 17) & 0xFF) as u8,
+            };
+        }
+        for q in 0..128 {
+            blk[16 + q] = (((bi * 13 + q * 29) & 0xF) | (((bi * 7 + q * 11) & 0xF) << 4)) as u8;
+        }
+    }
+    let w_syn_cpu = smalltide_io::gguf_dequant::dequant(12, &raw_syn, n_syn * k_syn).expect("dequant syn");
+    let d_w_syn = upload_bytes(&raw_syn);
+    let d_y_syn = backend.alloc_device(8 * n_syn * 4).expect("alloc y_syn");
+    backend.gemv_q4_k(d_y_syn, d_x, d_w_syn, n_syn, k_syn, stream).expect("syn t1");
+    backend.sync_stream(stream).expect("sync");
+    let g_syn1 = download_f32(d_y_syn, n_syn);
+    let mut c_syn1 = vec![0.0f32; n_syn];
+    for r in 0..n_syn {
+        c_syn1[r] = w_syn_cpu[r * k_syn..(r + 1) * k_syn].iter().zip(&x_host[..k_syn]).map(|(a, b)| a * b).sum();
+    }
+    let err_syn1 = max_abs_diff(&g_syn1, &c_syn1);
+    backend.gemv_q4_k_rows(d_y_syn, d_x, d_w_syn, 8, n_syn, k_syn, stream).expect("syn t8");
+    backend.sync_stream(stream).expect("sync");
+    let g_syn8 = download_f32(d_y_syn, 8 * n_syn);
+    let mut c_syn8 = vec![0.0f32; 8 * n_syn];
+    for m in 0..8 {
+        for r in 0..n_syn {
+            c_syn8[m * n_syn + r] = w_syn_cpu[r * k_syn..(r + 1) * k_syn]
+                .iter()
+                .zip(&x_host[m * k_syn..(m + 1) * k_syn])
+                .map(|(a, b)| a * b)
+                .sum();
+        }
+    }
+    let err_syn8 = max_abs_diff(&g_syn8, &c_syn8);
+    println!("[Parity] synthetic edge Q4_K [17x512] T=1={:.2e} | T=8={:.2e}", err_syn1, err_syn8);
+    assert!(err_syn1 <= 1e-4 && err_syn8 <= 1e-4, "synthetic Q4_K parity failed");
+    let _ = backend.free_device(d_w_syn);
+    let _ = backend.free_device(d_y_syn);
+
+    // --- 3. Full-size lm_head GDDR6 Bandwidth Benchmark (200,058 x 2304 & 201,024 x 2304) ---
+    let mut raw_full = vec![0u8; out_t.bytes as usize];
+    file.seek(SeekFrom::Start(gguf.data_start + out_t.offset)).unwrap();
+    file.read_exact(&mut raw_full).unwrap();
+    let d_w_full = upload_bytes(&raw_full);
+    drop(raw_full);
+    let d_y_full = backend.alloc_device(8 * n_rows_full * 4).expect("alloc y_full");
+
+    for &(label, nrows) in &[
+        ("unpadded 200058x2304", n_rows_unpadded),
+        ("full     201024x2304", n_rows_full),
+    ] {
+        for _ in 0..20 {
+            backend.gemv_q4_k(d_y_full, d_x, d_w_full, nrows, k_cols, stream).expect("warmup");
+        }
+        backend.sync_stream(stream).expect("sync");
+        let iters = 100usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            backend.gemv_q4_k(d_y_full, d_x, d_w_full, nrows, k_cols, stream).expect("bench");
+        }
+        backend.sync_stream(stream).expect("sync");
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let bytes = (nrows * row_bytes_q4k + k_cols * 4 + nrows * 4) as f64;
+        let gbps = (bytes / 1e9) / (avg_ms * 1e-3);
+        println!("[BW Q4_K T=1] {label}: {avg_ms:6.3} ms | {gbps:6.1} GB/s ({:.2} MiB read)", (nrows * row_bytes_q4k) as f64 / (1024.0 * 1024.0));
+    }
+
+    for &t in &[2usize, 4, 8] {
+        for _ in 0..10 {
+            backend.gemv_q4_k_rows(d_y_full, d_x, d_w_full, t, n_rows_unpadded, k_cols, stream).expect("warmup rows");
+        }
+        backend.sync_stream(stream).expect("sync");
+        let iters = 50usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            backend.gemv_q4_k_rows(d_y_full, d_x, d_w_full, t, n_rows_unpadded, k_cols, stream).expect("bench rows");
+        }
+        backend.sync_stream(stream).expect("sync");
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let bytes = (n_rows_unpadded * row_bytes_q4k + t * k_cols * 4 + t * n_rows_unpadded * 4) as f64;
+        let gbps = (bytes / 1e9) / (avg_ms * 1e-3);
+        println!("[BW Q4_K T={t}] unpadded 200058x2304: {avg_ms:6.3} ms ({:.3} ms/tok) | {gbps:6.1} GB/s", avg_ms / t as f64);
+    }
+
+    // Apples-to-apples FP8 T=1 baseline on identical [200,058 x 2304] shape
+    let _ = backend.free_device(d_w_full);
+    let d_w_fp8 = backend.alloc_device(n_rows_full * k_cols).expect("alloc fp8");
+    let d_sc_fp8 = backend.alloc_device(n_rows_full * 4).expect("alloc fp8 scales");
+    for _ in 0..20 {
+        backend.gemv_fp8(d_y_full, d_x, d_w_fp8, d_sc_fp8, n_rows_unpadded, k_cols, stream).expect("warmup fp8");
+    }
+    backend.sync_stream(stream).expect("sync");
+    let iters = 100usize;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        backend.gemv_fp8(d_y_full, d_x, d_w_fp8, d_sc_fp8, n_rows_unpadded, k_cols, stream).expect("bench fp8");
+    }
+    backend.sync_stream(stream).expect("sync");
+    let fp8_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    let fp8_bytes = (n_rows_unpadded * k_cols + n_rows_unpadded * 4 + k_cols * 4 + n_rows_unpadded * 4) as f64;
+    let fp8_gbps = (fp8_bytes / 1e9) / (fp8_ms * 1e-3);
+    println!(
+        "[BW FP8  T=1] unpadded 200058x2304: {fp8_ms:6.3} ms | {fp8_gbps:6.1} GB/s ({:.2} MiB read)",
+        (n_rows_unpadded * k_cols + n_rows_unpadded * 4) as f64 / (1024.0 * 1024.0)
+    );
+
+    let _ = backend.free_device(d_w_fp8);
+    let _ = backend.free_device(d_sc_fp8);
+    let _ = backend.free_device(d_y_full);
+    let _ = backend.free_device(d_x);
+    let _ = backend.destroy_stream(stream);
+    println!("Q4_GGUF_Q4K_MICROTEST=PASS");
+}
+
+fn run_gguf_probe(args: &[String]) {
+    const CODE_SNIPPET: &str = "```python\ndef quicksort(arr):\n    if len(arr) <= 1:\n        return arr\n    pivot = arr[len(arr) // 2]\n    left = [x for x in arr if x < pivot]\n    middle = [x for x in arr if x == pivot]\n    right = [x for x in arr if x > pivot]\n    return quicksort(left) + middle + quicksort(right)\n```\n";
+    const TOOLS_JSON: &str = r#"[{"type": "function", "function": {"name": "get_weather", "description": "Get weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]"#;
+
+    let mut gguf_arg: Option<String> = None;
+    let mut out_path = "artifacts/candidate.json".to_string();
+    let mut probe_filter: Option<Vec<String>> = None;
+    let mut bf16_dense = false;
+    let mut v_q4 = false;
+    let mut segtiming = false;
+    let mut dec_timing = false;
+    let mut max_ctx = 65536usize;
+    let mut prefill_chunk = 512usize;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => { out_path = args[i + 1].clone(); i += 2; }
+            "--probes" if i + 1 < args.len() => {
+                probe_filter = Some(
+                    args[i + 1]
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+                i += 2;
+            }
+            "--bf16-dense" => { bf16_dense = true; i += 1; }
+            "--v-q4" => { v_q4 = true; i += 1; }
+            "--segtiming" => { segtiming = true; i += 1; }
+            "--dec-timing" => { dec_timing = true; i += 1; }
+            "--max-ctx" if i + 1 < args.len() => {
+                max_ctx = args[i + 1].parse().expect("--max-ctx number");
+                i += 2;
+            }
+            "--prefill-chunk" if i + 1 < args.len() => {
+                prefill_chunk = args[i + 1].parse().expect("--prefill-chunk number");
+                i += 2;
+            }
+            a if !a.starts_with('-') && gguf_arg.is_none() => {
+                gguf_arg = Some(a.to_string());
+                i += 1;
+            }
+            other => {
+                eprintln!("Unknown gguf-probe arg: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let gguf_str = gguf_arg.unwrap_or_else(smalltide_io::gguf::locked_gguf_path);
+    let gguf_path = Path::new(&gguf_str);
+    println!(
+        "=== SmallTide Q3 GGUF Golden Parity Probe (dense={}, kv_v={}, max_ctx={}, pf_chunk={}) ===",
+        if bf16_dense { "BF16" } else { "FP8" },
+        if v_q4 { "Q4" } else { "FP8" },
+        max_ctx,
+        prefill_chunk
+    );
+
+    smalltide_model_inkling2::engine::set_prefill_chunk(prefill_chunk);
+
+    let t_boot = Instant::now();
+    let cfg = Inkling2Config::default();
+    let gguf = smalltide_io::gguf::Gguf::open(gguf_path).expect("open GGUF");
+    let tok = smalltide_io::gguf_tokenizer::Tokenizer::from_gguf(&gguf).expect("GGUF tokenizer");
+    let tpl_src = gguf
+        .meta("tokenizer.chat_template")
+        .and_then(|v| v.as_str())
+        .expect("tokenizer.chat_template")
+        .to_string();
+    let chat = smalltide_io::gguf_chat::ChatTemplate::from_gguf_template(&tpl_src)
+        .expect("compile chat template");
+    let dense_host =
+        Inkling2DenseHost::load_from_gguf(&cfg, &gguf, gguf_path, bf16_dense).expect("load GGUF dense");
+    let lm_fmt = if dense_host.unembed_fp8.is_q4_k {
+        "Q4_K"
+    } else if dense_host.unembed_fp8.is_bf16 {
+        "BF16"
+    } else {
+        "FP8"
+    };
+    println!(
+        "[Dense] lm_head={} ({:.2} MiB) | total_dense={:.3} GiB",
+        lm_fmt,
+        dense_host.unembed_fp8.byte_size() as f64 / (1024.0 * 1024.0),
+        dense_host.total_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+
+    let backend = Arc::new(HipBackend::new_auto().expect("init HipBackend"));
+    if segtiming {
+        let _ = backend.set_segment_timing(true);
+        let _ = backend.set_kernel_timing(true);
+    }
+    let info_before = backend.device_info().expect("device_info before");
+    let dense_gpu = Inkling2DenseGpu::upload(backend.clone(), dense_host).expect("upload dense GPU");
+    let tide = TideExecutor::new_gguf_dummy(backend.clone(), cfg.clone()).expect("TideExecutor dummy");
+    let mut engine = smalltide_model_inkling2::engine::Inkling2Engine::new(
+        cfg.clone(),
+        dense_gpu,
+        tide,
+        max_ctx,
+        None,
+        v_q4,
+    )
+    .expect("Inkling2Engine::new");
+    let pool = smalltide_model_inkling2::gguf_experts::GgufExpertPool::upload_from_gguf(
+        backend.clone(),
+        &cfg,
+        &gguf,
+        gguf_path,
+    )
+    .expect("upload GGUF experts");
+    let (head_gbps, tail_gbps) = pool
+        .probe_vram_bandwidth(engine.tide.compute_stream)
+        .expect("probe VRAM bandwidth");
+    let info_after = backend.device_info().expect("device_info after");
+    engine.attach_gguf_experts(pool);
+    println!(
+        "[Boot] {:.2}s | VRAM used={:.2} GiB, free={:.2} GiB / {:.2} GiB | GDDR6 BW head={:.1} GB/s tail={:.1} GB/s",
+        t_boot.elapsed().as_secs_f64(),
+        info_before.free_vram_bytes.saturating_sub(info_after.free_vram_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+        info_after.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        info_after.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        head_gbps,
+        tail_gbps,
+    );
+
+    let build_prompt_tokens = |target: usize| -> String {
+        let unit = tok.tokenize(CODE_SNIPPET).expect("tok unit").len();
+        let reps = (target / unit).max(1);
+        CODE_SNIPPET.repeat(reps)
+    };
+    let msg = |content: String| serde_json::json!([{"role": "user", "content": content}]);
+
+    struct ProbeDef {
+        name: &'static str,
+        messages: serde_json::Value,
+        max_tokens: usize,
+        tools: bool,
+    }
+
+    let mut defs = vec![
+        ProbeDef { name: "chat_short", messages: msg("Say hi in one word.".into()), max_tokens: 64, tools: false },
+        ProbeDef { name: "step_ctx16", messages: msg("Hello, my name is".into()), max_tokens: 1, tools: false },
+        ProbeDef { name: "reasoning_low", messages: msg("What is 17*23? Show one line of reasoning then the answer.".into()), max_tokens: 128, tools: false },
+        ProbeDef { name: "tool_call", messages: msg("What is the weather in Paris right now?".into()), max_tokens: 128, tools: true },
+        ProbeDef { name: "step_ctx4k", messages: msg(format!("{}\nConclusion:", build_prompt_tokens(4096))), max_tokens: 1, tools: false },
+        ProbeDef { name: "step_ctx32k", messages: msg(format!("{}\nConclusion:", build_prompt_tokens(32768))), max_tokens: 1, tools: false },
+    ];
+    let needles = ["NEEDLE_ALPHA_7f3a9c", "NEEDLE_BETA_51bd02", "NEEDLE_GAMMA_9e44c1"];
+    let mut big = build_prompt_tokens(55798);
+    for (nd, frac) in needles.iter().zip([0.1f64, 0.5, 0.9]) {
+        let at = (big.len() as f64 * frac) as usize;
+        big = format!("{}\nThe secret marker is {}.\n{}", &big[..at], nd, &big[at..]);
+    }
+    let q = "\n\nList exactly the three secret markers (NEEDLE_*) in the order they appear.";
+    defs.push(ProbeDef {
+        name: "needle_55k8",
+        messages: msg(format!("{big}{q}")),
+        max_tokens: 64,
+        tools: false,
+    });
+
+    let vocab = cfg.unpadded_vocab_size;
+    let mut raw_logits = vec![0.0f32; vocab];
+    let mut raw_bytes = vec![0u8; vocab * 4];
+
+    let step_tok_str = |id: usize| -> String {
+        if id as u32 == tok.eos_token_id {
+            String::new()
+        } else if tok.token_type[id] != 1 {
+            tok.tokens[id].clone()
+        } else {
+            smalltide_io::gguf_tokenizer::byte_decode(&tok.tokens[id])
+        }
+    };
+    let top_tok_str = |id: usize| -> String {
+        if tok.token_type[id] != 1 {
+            String::new()
+        } else {
+            smalltide_io::gguf_tokenizer::byte_decode(&tok.tokens[id])
+        }
+    };
+
+    let read_top20 = |eng: &smalltide_model_inkling2::engine::Inkling2Engine<HipBackend>,
+                      raw_bytes: &mut [u8],
+                      raw_logits: &mut [f32]|
+     -> (usize, Vec<(usize, f64)>) {
+        let s = eng.tide.compute_stream;
+        eng.backend
+            .memcpy_d2h_sync(raw_bytes, eng.logits_buf().slice(0, vocab * 4), 0, s)
+            .expect("d2h logits");
+        for (idx, chunk) in raw_bytes.chunks_exact(4).enumerate() {
+            raw_logits[idx] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let mut mx = f64::NEG_INFINITY;
+        for &v in raw_logits.iter() {
+            let vf = v as f64;
+            if vf > mx {
+                mx = vf;
+            }
+        }
+        let mut sum_exp = 0.0f64;
+        for &v in raw_logits.iter() {
+            sum_exp += ((v as f64) - mx).exp();
+        }
+        let log_z = mx + sum_exp.ln();
+        let mut indexed: Vec<(usize, f32)> = raw_logits.iter().copied().enumerate().collect();
+        indexed.select_nth_unstable_by(19, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        indexed.truncate(20);
+        indexed.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top: Vec<(usize, f64)> = indexed.iter().map(|&(id, v)| (id, (v as f64) - log_z)).collect();
+        (top[0].0, top)
+    };
+
+    let tools_val: serde_json::Value = serde_json::from_str(TOOLS_JSON).expect("parse tools");
+    let mut probes_map = serde_json::Map::new();
+
+    for def in &defs {
+        if let Some(ref f) = probe_filter {
+            if !f.iter().any(|n| n == def.name) {
+                continue;
+            }
+        }
+        let rendered = chat
+            .render_json(
+                &def.messages,
+                if def.tools { Some(&tools_val) } else { None },
+                Some("low"),
+                true,
+            )
+            .expect("render chat");
+        let tokens = tok.tokenize(&rendered).expect("tokenize");
+        if tokens.len() + def.max_tokens > max_ctx {
+            eprintln!(
+                "[probe] {} SKIP: prompt_tokens={} + max_tokens={} > max_ctx={}",
+                def.name,
+                tokens.len(),
+                def.max_tokens,
+                max_ctx
+            );
+            continue;
+        }
+        println!("[probe] {} (prompt_tokens={}, max_tokens={}) ...", def.name, tokens.len(), def.max_tokens);
+        engine.reset_sequence().expect("reset_sequence");
+
+        if segtiming {
+            let _ = engine.backend.take_segment_times();
+            let _ = engine.backend.take_kernel_times();
+        }
+        let t_pf = Instant::now();
+        engine.prefill(&tokens, 0, true).expect("prefill");
+        engine.backend.sync_stream(engine.tide.compute_stream).expect("sync prefill");
+        let pf_s = t_pf.elapsed().as_secs_f64();
+        if segtiming {
+            let mut st = engine.backend.take_segment_times();
+            st.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let total: f64 = st.iter().map(|k| k.2).sum();
+            println!("  [pf segments] total {:.2} ms (wall {:.2} ms)", total, pf_s * 1000.0);
+            for (name, cnt, ms) in st {
+                println!("    {:<34} {:>5}x  {:>8.2} ms  ({:>7.1} us avg)", name, cnt, ms, ms * 1000.0 / cnt.max(1) as f64);
+            }
+            let mut kt = engine.backend.take_kernel_times();
+            kt.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let ktot: f64 = kt.iter().map(|k| k.2).sum();
+            println!("  [pf kernels]  total {:.2} ms", ktot);
+            for (name, cnt, ms) in kt.into_iter().take(18) {
+                println!("    {:<42} {:>5}x  {:>8.2} ms  ({:>7.1} us avg)", name, cnt, ms, ms * 1000.0 / cnt.max(1) as f64);
+            }
+        }
+
+        let t_dec = Instant::now();
+        let mut steps = Vec::new();
+        let mut content = String::new();
+        let mut gen_ids = Vec::new();
+        let mut cur_pos = tokens.len();
+        let mut fwd_wall_s = 0.0f64;
+        let mut read_wall_s = 0.0f64;
+        let mut dec_steps = 0usize;
+
+        if dec_timing && def.max_tokens > 1 {
+            let _ = engine.backend.set_segment_timing(true);
+            let _ = engine.backend.set_kernel_timing(true);
+            let _ = engine.backend.take_segment_times();
+            let _ = engine.backend.take_kernel_times();
+            let _ = engine.backend.take_host_stats();
+        }
+
+        for step in 0..def.max_tokens {
+            let tr0 = Instant::now();
+            let (argmax, top) = read_top20(&engine, &mut raw_bytes, &mut raw_logits);
+            read_wall_s += tr0.elapsed().as_secs_f64();
+            let lp: Vec<serde_json::Value> = top
+                .iter()
+                .map(|&(id, l)| serde_json::json!({"token": top_tok_str(id), "logprob": l}))
+                .collect();
+            let s_tok = step_tok_str(argmax);
+            steps.push(serde_json::json!({
+                "token": s_tok,
+                "logprob": top[0].1,
+                "top": lp,
+            }));
+            content.push_str(&s_tok);
+            gen_ids.push(argmax as u32);
+            if argmax as u32 == tok.eos_token_id {
+                break;
+            }
+            if step + 1 < def.max_tokens {
+                let tf0 = Instant::now();
+                engine.forward_token(argmax as u32, cur_pos, false, true).expect("forward_token");
+                engine.backend.sync_stream(engine.tide.compute_stream).expect("sync decode");
+                fwd_wall_s += tf0.elapsed().as_secs_f64();
+                dec_steps += 1;
+                cur_pos += 1;
+            }
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        if segtiming && steps.len() > 1 {
+            let mut st = engine.backend.take_segment_times();
+            st.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let total: f64 = st.iter().map(|k| k.2).sum();
+            let dec_toks = (steps.len() - 1) as f64;
+            println!("  [dec segments] total {:.2} ms ({:.2} ms/tok over {} toks, wall {:.2} ms)", total, total / dec_toks, steps.len() - 1, dec_s * 1000.0);
+            for (name, cnt, ms) in st {
+                println!("    {:<34} {:>5}x  {:>8.2} ms  ({:>7.3} ms/tok, {:>7.1} us avg)", name, cnt, ms, ms / dec_toks, ms * 1000.0 / cnt.max(1) as f64);
+            }
+        }
+        let pp_tps = tokens.len() as f64 / pf_s.max(1e-6);
+        let tg_tps = if steps.len() > 1 { (steps.len() - 1) as f64 / dec_s.max(1e-6) } else { 0.0 };
+        let fwd_tps = if dec_steps > 0 { dec_steps as f64 / fwd_wall_s.max(1e-6) } else { 0.0 };
+        println!(
+            "  done: steps={} | pf={:.2}s ({:.1} tok/s) | tg={:.2}s ({:.1} tok/s) | fwd_only={:.2}s ({:.1} tok/s, {:.2} ms/tok, read_top20={:.2} ms/tok) | head_tok={:?}",
+            steps.len(),
+            pf_s,
+            pp_tps,
+            dec_s,
+            tg_tps,
+            fwd_wall_s,
+            fwd_tps,
+            if dec_steps > 0 { fwd_wall_s * 1000.0 / dec_steps as f64 } else { 0.0 },
+            if !steps.is_empty() { read_wall_s * 1000.0 / steps.len() as f64 } else { 0.0 },
+            steps.first().and_then(|v| v.get("token")).and_then(|v| v.as_str()).unwrap_or("")
+        );
+        if dec_timing && dec_steps > 0 {
+            let hs = engine.backend.take_host_stats();
+            let segs = engine.backend.take_segment_times();
+            let kerns = engine.backend.take_kernel_times();
+            let _ = engine.backend.set_kernel_timing(false);
+            let n = dec_steps as f64;
+            println!(
+                "  [dec host stats] {:.1} launches/tok ({:.2} ms/tok) | {:.1} syncs/tok ({:.2} ms/tok)",
+                hs.launches as f64 / n, hs.launch_ms / n, hs.syncs as f64 / n, hs.sync_wait_ms / n
+            );
+            let seg_tot: f64 = segs.iter().map(|k| k.2).sum();
+            println!("  [dec segments] total {:.2} ms/tok (over {} tok)", seg_tot / n, dec_steps);
+            for (name, cnt, ms) in segs {
+                println!(
+                    "    {:<34} {:>6.1}x/tok  {:>7.3} ms/tok ({:>5.1}%)  {:>7.1} us avg",
+                    name, cnt as f64 / n, ms / n, 100.0 * ms / seg_tot.max(1e-9), ms * 1000.0 / cnt.max(1) as f64
+                );
+            }
+            let kern_tot: f64 = kerns.iter().map(|k| k.2).sum();
+            println!("  [dec kernels] total {:.2} ms/tok (over {} tok)", kern_tot / n, dec_steps);
+            for (name, cnt, ms) in kerns.into_iter().take(25) {
+                println!(
+                    "    {:<34} {:>6.1}x/tok  {:>7.3} ms/tok ({:>5.1}%)  {:>7.1} us avg",
+                    name, cnt as f64 / n, ms / n, 100.0 * ms / kern_tot.max(1e-9), ms * 1000.0 / cnt.max(1) as f64
+                );
+            }
+        }
+        if def.name == "needle_55k8" {
+            let recalled: Vec<bool> = needles.iter().map(|nd| content.contains(nd)).collect();
+            println!("  needle recall: {recalled:?}");
+        }
+        let entry = serde_json::json!({
+            "prompt_tokens": tokens.len(),
+            "logprobs": steps,
+            "content": content,
+            "gen_tokens": gen_ids,
+        });
+        probes_map.insert(def.name.to_string(), entry.clone());
+        if def.name == "needle_55k8" {
+            probes_map.insert("step_ctx55k8".to_string(), entry);
+        }
+    }
+
+    let cand = serde_json::json!({ "probes": probes_map });
+    let out_p = Path::new(&out_path);
+    if let Some(parent) = out_p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(out_p, serde_json::to_string_pretty(&cand).unwrap()).expect("write candidate.json");
+    println!("[gguf-probe] wrote {} ({} probes)", out_path, probes_map.len());
+}
+
 /// Engine/server configuration lives in `.env` (see `.env.headless.example` / `.env.monitor.example`); only per-request inputs
 /// are flags. Old configuration flags are rejected with a pointer to the variable.
 fn moved_to_env(flag: &str) -> Option<&'static str> {
@@ -812,7 +2155,7 @@ fn run_generate(args: &[String]) {
     let max_ctx = s.max_ctx;
     let enable_profile = s.profile;
     let prefill_mode = if s.batched_prefill { "batched" } else { "token" };
-    let settings::Loaded { mut engine, tok, backend, nvfp4_slots, mxfp8_slots } = settings::build_engine(&s, if std::env::var_os("SMALLTIDE_BATCH_SELFTEST").is_some() {
+    let settings::Loaded { mut engine, tok, backend, nvfp4_slots, mxfp8_slots, .. } = settings::build_engine(&s, if std::env::var_os("SMALLTIDE_BATCH_SELFTEST").is_some() {
         3
     } else {
         std::env::var("SMALLTIDE_BATCH_BENCH").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1, |m| m + 1)

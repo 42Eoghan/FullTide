@@ -675,6 +675,17 @@ pub fn render_chat(
     tools: Option<&OJson>,
     reasoning_effort: Option<&OJson>,
 ) -> Result<RenderedChat, String> {
+    render_chat_with_options(messages, tools, reasoning_effort, true)
+}
+
+/// Like [`render_chat`], with explicit control over preserving historical assistant
+/// `reasoning_content` (`preserve_reasoning=false` mirrors `--no-reasoning-preserve`).
+pub fn render_chat_with_options(
+    messages: &[OJson],
+    tools: Option<&OJson>,
+    reasoning_effort: Option<&OJson>,
+    preserve_reasoning: bool,
+) -> Result<RenderedChat, String> {
     let messages = canonicalize_messages(messages)?;
     let role_token = |r: &str| match r {
         "user" => Some("<|message_user|>"),
@@ -731,7 +742,11 @@ pub fn render_chat(
         }
         let is_asst = role == "assistant";
         let tool_calls = m.get("tool_calls").filter(|v| v.truthy());
-        let reasoning = m.get("reasoning_content").filter(|v| v.truthy());
+        let reasoning = if preserve_reasoning {
+            m.get("reasoning_content").filter(|v| v.truthy())
+        } else {
+            None
+        };
         if is_asst {
             if let Some(r) = reasoning {
                 let _ = write!(out, "{header}<|content_thinking|>{}<|end_message|>", guard_text(&r.py_str()));
@@ -1329,5 +1344,35 @@ mod tests {
         let mut m = StopMatcher::new(vec!["xyz".into()]);
         assert_eq!(m.push("hello x"), ("hello ".into(), false));
         assert_eq!(m.push("a"), ("xa".into(), false));
+    }
+
+    #[test]
+    fn no_reasoning_preserve_strips_history_thinking() {
+        let OJson::Arr(m) = parse_json(
+            r#"[
+                {"role":"user","content":"Check bill.php"},
+                {"role":"assistant","content":null,"reasoning_content":"OLD_THOUGHT_TOOL_LOOP",
+                 "tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":"{\"path\":\"bill.php\"}"}}]},
+                {"role":"tool","tool_call_id":"c1","content":"<?php // ok"},
+                {"role":"assistant","content":"Done checking.","reasoning_content":"OLD_THOUGHT_FINAL"},
+                {"role":"user","content":"Now run tests"}
+            ]"#,
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let low = OJson::Str("low".into());
+        let preserved = render_chat_with_options(&m, None, Some(&low), true).unwrap().prompt;
+        assert!(preserved.contains("Thinking effort level: 0.2"));
+        assert!(preserved.contains("<|content_thinking|>OLD_THOUGHT_TOOL_LOOP<|end_message|>"));
+        assert!(preserved.contains("<|content_thinking|>OLD_THOUGHT_FINAL<|end_message|>"));
+
+        let stripped = render_chat_with_options(&m, None, Some(&low), false).unwrap().prompt;
+        assert!(stripped.contains("Thinking effort level: 0.2"));
+        assert!(!stripped.contains("<|content_thinking|>"));
+        assert!(!stripped.contains("OLD_THOUGHT_TOOL_LOOP"));
+        assert!(!stripped.contains("OLD_THOUGHT_FINAL"));
+        assert!(stripped.contains("<|content_invoke_tool_json|>"));
+        assert!(stripped.contains("Done checking."));
     }
 }

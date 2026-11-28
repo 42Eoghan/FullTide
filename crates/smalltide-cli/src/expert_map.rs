@@ -265,4 +265,50 @@ mod tests {
         assert_eq!(unchanged["routes"].as_array().unwrap().len(), 0);
         assert_eq!(unchanged["route_seq"].as_u64().unwrap(), 1);
     }
+
+    #[test]
+    fn gguf_resident_map_and_routes_serialize_cleanly() {
+        use smalltide_tide::expert_map::RESIDENT;
+        let n_log = 48usize;
+        let e = 128usize;
+        let physical: Vec<usize> = (0..n_log)
+            .map(|il| {
+                if il < 6 {
+                    il
+                } else if il < 42 {
+                    6 + (il - 6) % 12
+                } else {
+                    18 + (il - 42)
+                }
+            })
+            .collect();
+        let picks: Vec<(u16, f32, bool)> = (0..n_log * 8).map(|i| ((i % e) as u16, 0.125, false)).collect();
+        let m = ExpertMap {
+            world: 1,
+            busy: true,
+            layers: (0..n_log).collect(),
+            physical,
+            experts: e,
+            slots: 24 * e,
+            spare: 0,
+            state: vec![RESIDENT; n_log * e],
+            demand: None,
+            counters: Vec::new(),
+            events: Vec::new(),
+            routes: vec![MapRoute { seq: 1, at: 0.0, lane: 0, pos: 12, token: 77, topk: 8, picks }],
+            rescue: None,
+        };
+        let out = json(&m, "inkling-2-mini", "inkling2", &Ask::parse("compact=1"), None);
+        assert_eq!(out["physical_layers"].as_u64().unwrap(), 24);
+        assert_eq!(out["total_experts"].as_u64().unwrap(), 3072);
+        assert_eq!(out["counts"]["resident"].as_u64().unwrap(), 3072);
+        assert_eq!(out["counts"]["not_loaded"].as_u64().unwrap(), 0);
+        assert_eq!(out["resident_per_layer"].as_array().unwrap().len(), 48);
+        assert!(out["resident_per_layer"].as_array().unwrap().iter().all(|v| v.as_u64() == Some(128)));
+        assert_eq!(out["has_demand"].as_bool().unwrap(), false);
+        assert!(out["demand"].is_null());
+        assert!(out["rescue"].is_null());
+        assert_eq!(out["routes"].as_array().unwrap().len(), 1);
+        assert!(out["routes"][0]["p"].is_string());
+    }
 }
