@@ -457,7 +457,7 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn, gguf_moe_w13_decode_iq1s, gguf_moe_w13_decode_iq2xxs, gguf_moe_w13_decode_iq2xs, gguf_moe_w13_decode_iq2s, gguf_moe_w13_decode_iq3xxs, gguf_moe_w13_decode_iq3s, gguf_moe_w2_decode_mxfp4, gguf_moe_w2_decode_nvfp4, gguf_moe_w2_decode_q20, gguf_moe_w2_decode_iq4nl, gguf_moe_post_decode, gguf_moe_w13_grouped, gguf_moe_w2_grouped, gemv_q4_k_f32, gemv_q4_k_rows_f32, gguf_moe_group_rows_m64, gguf_moe_w13_wmma_m64_iq1s, gguf_moe_w13_wmma_m64_iq2xxs, gguf_moe_w13_wmma_m64_iq2xs, gguf_moe_w13_wmma_m64_iq2s, gguf_moe_w13_wmma_m64_iq3xxs, gguf_moe_w13_wmma_m64_iq3s, gguf_moe_w2_wmma_m64_mxfp4, gguf_moe_w2_wmma_m64_nvfp4, gguf_moe_w2_wmma_m64_q20, gguf_moe_w2_wmma_m64_iq4nl, gemv_fp8_swz, gemv_multi_swz, gemv_multi_rows_swz, gemv_multi_wmma_swz, gemv_multi_wmma_m32_swz, gemv_multi_wmma_m64_swz, gemm_fp8_rows_wmma_small_swz, gemm_fp8_rows_wmma_swz, gemm_fp8_rows_wmma_x16_swz, gemm_fp8_rows_wmma_x16_m32_swz, gemm_fp8_rows_wmma_x16_m64_swz, gemv_fp8_rows_swz)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, ablate_proj_rows_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn, gguf_moe_w13_decode_iq1s, gguf_moe_w13_decode_iq2xxs, gguf_moe_w13_decode_iq2xs, gguf_moe_w13_decode_iq2s, gguf_moe_w13_decode_iq3xxs, gguf_moe_w13_decode_iq3s, gguf_moe_w2_decode_mxfp4, gguf_moe_w2_decode_nvfp4, gguf_moe_w2_decode_q20, gguf_moe_w2_decode_iq4nl, gguf_moe_post_decode, gguf_moe_w13_grouped, gguf_moe_w2_grouped, gemv_q4_k_f32, gemv_q4_k_rows_f32, gguf_moe_group_rows_m64, gguf_moe_w13_wmma_m64_iq1s, gguf_moe_w13_wmma_m64_iq2xxs, gguf_moe_w13_wmma_m64_iq2xs, gguf_moe_w13_wmma_m64_iq2s, gguf_moe_w13_wmma_m64_iq3xxs, gguf_moe_w13_wmma_m64_iq3s, gguf_moe_w2_wmma_m64_mxfp4, gguf_moe_w2_wmma_m64_nvfp4, gguf_moe_w2_wmma_m64_q20, gguf_moe_w2_wmma_m64_iq4nl, gemv_fp8_swz, gemv_multi_swz, gemv_multi_rows_swz, gemv_multi_wmma_swz, gemv_multi_wmma_m32_swz, gemv_multi_wmma_m64_swz, gemm_fp8_rows_wmma_small_swz, gemm_fp8_rows_wmma_swz, gemm_fp8_rows_wmma_x16_swz, gemm_fp8_rows_wmma_x16_m32_swz, gemm_fp8_rows_wmma_x16_m64_swz, gemv_fp8_rows_swz)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -2079,6 +2079,54 @@ impl ComputeBackend for HipBackend {
                     self.kernels.final_logit_softcap_f32, v_arg.div_ceil(256), 1, 1, 256, 1, 1, 0, s, params.as_mut_ptr(), ptr::null_mut(),
                 ),
                 "launch(final_logit_softcap_f32)",
+            )
+        }
+    }
+
+    fn ablate_proj_rows_f32(
+        &self,
+        x: DeviceBuf,
+        v0: DeviceBuf,
+        v1: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        scale: f32,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || hidden == 0 {
+            return Ok(());
+        }
+        let mut d_x = self.dev_ptr(x)?;
+        let mut d_v0 = self.dev_ptr(v0)?;
+        let mut d_v1 = self.dev_ptr(v1)?;
+        let s = self.raw_stream(stream)?;
+        let mut r_arg = rows as u32;
+        let mut h_arg = hidden as u32;
+        let mut sc_arg = scale;
+        let mut params: [*mut c_void; 6] = [
+            &mut d_x as *mut _ as *mut c_void,
+            &mut d_v0 as *mut _ as *mut c_void,
+            &mut d_v1 as *mut _ as *mut c_void,
+            &mut r_arg as *mut _ as *mut c_void,
+            &mut h_arg as *mut _ as *mut c_void,
+            &mut sc_arg as *mut _ as *mut c_void,
+        ];
+        unsafe {
+            check_hip(
+                self.launch_raw(
+                    self.kernels.ablate_proj_rows_f32,
+                    r_arg,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    s,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "launch(ablate_proj_rows_f32)",
             )
         }
     }
@@ -4116,6 +4164,64 @@ mod swz_tests {
         b.free_device(dy2s).unwrap();
         b.free_device(dy3f).unwrap();
         b.free_device(dy3s).unwrap();
+        b.destroy_stream(s).unwrap();
+    }
+
+    #[test]
+    fn test_ablate_proj_rows_f32() {
+        let b = HipBackend::new_auto().unwrap();
+        let s = b.create_stream(smalltide_core::backend::QueueKind::Compute).unwrap();
+        let hidden = 2304usize;
+
+        // Orthonormal v0, v1
+        let mut v0 = vec![0.0f32; hidden];
+        let mut v1 = vec![0.0f32; hidden];
+        for i in 0..hidden {
+            if i % 2 == 0 {
+                v0[i] = ((i as f32) * 0.13).sin();
+            } else {
+                v1[i] = ((i as f32) * 0.17).cos();
+            }
+        }
+        let n0: f64 = v0.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+        let n1: f64 = v1.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+        for x in &mut v0 { *x = ((*x as f64) / n0) as f32; }
+        for x in &mut v1 { *x = ((*x as f64) / n1) as f32; }
+
+        let dv0 = upload_f32(&b, &v0, s);
+        let dv1 = upload_f32(&b, &v1, s);
+
+        for &(rows, scale) in &[(1usize, 1.0f32), (8usize, 1.2f32)] {
+            let x_init = gen_f32_vec(rows * hidden, 42 + rows as u64);
+            let dx = upload_f32(&b, &x_init, s);
+            b.ablate_proj_rows_f32(dx, dv0, dv1, rows, hidden, scale, s).unwrap();
+            let got = download_f32(&b, dx, rows * hidden, s);
+
+            let mut expected = vec![0.0f32; rows * hidden];
+            for r in 0..rows {
+                let row = &x_init[r * hidden..(r + 1) * hidden];
+                let d0: f64 = row.iter().zip(&v0).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                let d1: f64 = row.iter().zip(&v1).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+                for i in 0..hidden {
+                    expected[r * hidden + i] =
+                        ((row[i] as f64) - (scale as f64) * (d0 * (v0[i] as f64) + d1 * (v1[i] as f64))) as f32;
+                }
+                if (scale - 1.0).abs() < 1e-6 {
+                    let post_dot: f64 = got[r * hidden..(r + 1) * hidden]
+                        .iter()
+                        .zip(&v0)
+                        .map(|(&a, &b)| (a as f64) * (b as f64))
+                        .sum();
+                    assert!(post_dot.abs() < 1e-4, "row {r} post_dot={post_dot}");
+                }
+            }
+            let err = max_abs_diff(&got, &expected);
+            assert!(err <= 1e-5, "ablate_proj_rows_f32 rows={rows} scale={scale} err={err}");
+            b.free_device(dx).unwrap();
+        }
+
+        b.free_device(dv0).unwrap();
+        b.free_device(dv1).unwrap();
         b.destroy_stream(s).unwrap();
     }
 }

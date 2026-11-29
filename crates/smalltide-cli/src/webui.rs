@@ -291,12 +291,12 @@ fn scan_dir_recursive(
         let low = name.to_ascii_lowercase();
         if matches!(
             low.as_str(),
-            ".git" | "target" | "node_modules" | "refs" | "artifacts" | "logs" | ".cargo"
+            ".git" | "target" | "node_modules" | "refs" | "artifacts" | "logs" | ".cargo" | "refusal-directions"
         ) {
             continue;
         }
         if let Ok(ft) = entry.file_type() {
-            if ft.is_file() && is_gguf_file(&p) {
+            if ft.is_file() && is_gguf_file(&p) && !smalltide_io::gguf_ablate::is_refusal_direction_file(&p) {
                 let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 gguf_files.push((
                     low,
@@ -527,6 +527,8 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
 
     let w13_types: Vec<&str> = w13_types_set.values().copied().collect();
     let w2_types: Vec<&str> = w2_types_set.values().copied().collect();
+    let ablate_gguf = smalltide_io::gguf_ablate::find_matching_ablation_gguf(path, None)
+        .map(|p| p.to_string_lossy().into_owned());
 
     Ok(json!({
         "ok": true,
@@ -546,6 +548,7 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
         "total_vram_est_bytes_at_ctx": Value::Object(ctx_map),
         "presets": presets,
         "recommended_preset": rec,
+        "ablate_gguf": ablate_gguf,
     }))
 }
 

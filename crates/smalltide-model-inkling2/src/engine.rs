@@ -274,12 +274,25 @@ enum RescueWaitMode {
     Spin,
 }
 
+/// GPU-resident dual-direction refusal bank (`[n_visits][2][hidden_size]` F32).
+pub struct AblationBankGpu {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    pub fitted_on: String,
+    pub scale: f32,
+    pub n_steered: usize,
+    pub active_visits: Vec<bool>,
+    pub directions_buf: DeviceBuf,
+    pub enabled: bool,
+}
+
 pub struct Inkling2Engine<B: ComputeBackend> {
     pub backend: Arc<B>,
     pub cfg: Inkling2Config,
     pub dense: Inkling2DenseGpu<B>,
     pub tide: TideExecutor<B>,
     pub gguf_experts: Option<crate::gguf_experts::GgufExpertPool<B>>,
+    pub ablation: Option<AblationBankGpu>,
     pub global_max_seq: usize,
     pub(crate) layer_states: Vec<LogicalLayerState>,
     pub(crate) scratch: ActivationScratch,
@@ -607,6 +620,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             dense,
             tide,
             gguf_experts: None,
+            ablation: None,
             global_max_seq,
             layer_states,
             scratch,
@@ -675,6 +689,81 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// Attaches a 100%-VRAM-resident `GgufExpertPool` (disables Tide runtime transfers/rescues).
     pub fn attach_gguf_experts(&mut self, pool: crate::gguf_experts::GgufExpertPool<B>) {
         self.gguf_experts = Some(pool);
+    }
+
+    /// Uploads a runtime dual-direction refusal bank into VRAM (`~864 KiB` for 48x2x2304 F32).
+    pub fn attach_ablation(
+        &mut self,
+        bank: &smalltide_io::gguf_ablate::AblationBankHost,
+        enabled: bool,
+    ) -> Result<()> {
+        let byte_len = bank.directions.len() * 4;
+        let staging = self.backend.alloc_pinned(byte_len.max(4096))?;
+        let stream = self.tide.compute_stream;
+        let upload_res = (|| -> Result<DeviceBuf> {
+            let up = crate::weights::Uploader {
+                backend: self.backend.as_ref(),
+                staging,
+                stream,
+            };
+            up.upload_f32(&bank.directions)
+        })();
+        let _ = self.backend.free_pinned(staging);
+        let directions_buf = upload_res?;
+        if let Some(old) = self.ablation.take() {
+            let _ = self.backend.free_device(old.directions_buf);
+        }
+        self.ablation = Some(AblationBankGpu {
+            path: bank.path.clone(),
+            name: bank.name.clone(),
+            fitted_on: bank.fitted_on.clone(),
+            scale: bank.scale,
+            n_steered: bank.n_steered,
+            active_visits: bank.active_visits.clone(),
+            directions_buf,
+            enabled,
+        });
+        Ok(())
+    }
+
+    pub fn has_ablation(&self) -> bool {
+        self.ablation.is_some()
+    }
+
+    pub fn ablation_enabled(&self) -> bool {
+        self.ablation.as_ref().is_some_and(|a| a.enabled)
+    }
+
+    pub fn set_ablation_enabled(&mut self, enabled: bool) -> bool {
+        if let Some(a) = self.ablation.as_mut() {
+            a.enabled = enabled;
+            a.enabled
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply_ablation_if_active(
+        &self,
+        x: DeviceBuf,
+        rows: usize,
+        il: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let Some(ab) = self.ablation.as_ref() else {
+            return Ok(());
+        };
+        if !ab.enabled || !ab.active_visits.get(il).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let h = self.cfg.hidden_size;
+        let row_bytes = h * 4;
+        let base = il * 2 * row_bytes;
+        let v0 = ab.directions_buf.slice(base, row_bytes);
+        let v1 = ab.directions_buf.slice(base + row_bytes, row_bytes);
+        self.backend
+            .ablate_proj_rows_f32(x, v0, v1, rows, h, ab.scale, stream)
     }
 
     /// Total KV cache + short-conv VRAM allocated across all lanes (deduplicating the shared pool).
@@ -4203,6 +4292,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
                 h,
                 s,
             )?;
+            self.apply_ablation_if_active(self.scratch.cur, 1, il, s)?;
             let dt_moe = self.prof_end(t_moe, s);
             if self.profile_enabled { self.profile.moe_ms += dt_moe; }
             if self.dump.is_some() {
@@ -4483,6 +4573,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             h,
             s,
         )?;
+        self.apply_ablation_if_active(self.scratch.cur, 1, il, s)?;
         let dt_moe = self.prof_end(t_moe, s);
         if self.profile_enabled { self.profile.moe_ms += dt_moe; }
         if self.dump.is_some() {
@@ -4864,6 +4955,9 @@ impl<B: ComputeBackend> Drop for Inkling2Engine<B> {
         }
         if let Some(g) = self.gguf_experts.take() {
             let _ = g.free();
+        }
+        if let Some(ab) = self.ablation.take() {
+            let _ = self.backend.free_device(ab.directions_buf);
         }
         if let Some(pf) = self.pf.take() {
             pf.free(&*self.backend);

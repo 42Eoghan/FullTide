@@ -567,4 +567,66 @@ extern "C" __global__ void smalltide_rescue_wait_and_patch(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Runtime Dual-Direction Residual Projection (`stream_moe` ablation):
+//   For each row r in 0..rows:
+//     x[r] -= scale * ((x[r] . v0) * v0 + (x[r] . v1) * v1)
+//   Grid: (rows, 1, 1), Block: (256, 1, 1) -> 8 Wave32 wavefronts per row
+// ---------------------------------------------------------------------------
+extern "C" __global__ void smalltide_ablate_proj_rows_f32(
+    float* __restrict__ x,
+    const float* __restrict__ v0,
+    const float* __restrict__ v1,
+    uint32_t rows,
+    uint32_t hidden,
+    float scale
+) {
+    uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    float* row = x + static_cast<size_t>(r) * hidden;
+
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    for (uint32_t d = threadIdx.x; d < hidden; d += 256u) {
+        float xv = row[d];
+        d0 = fmaf(xv, v0[d], d0);
+        d1 = fmaf(xv, v1[d], d1);
+    }
+
+    __shared__ float sw0[8];
+    __shared__ float sw1[8];
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t wid  = threadIdx.x >> 5;
+    float s0 = wave32_sum(d0);
+    float s1 = wave32_sum(d1);
+    if (lane == 0u) {
+        sw0[wid] = s0;
+        sw1[wid] = s1;
+    }
+    __syncthreads();
+
+    __shared__ float c0;
+    __shared__ float c1;
+    if (threadIdx.x == 0u) {
+        float t0 = 0.0f;
+        float t1 = 0.0f;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            t0 += sw0[w];
+            t1 += sw1[w];
+        }
+        c0 = scale * t0;
+        c1 = scale * t1;
+    }
+    __syncthreads();
+
+    float sc0 = c0;
+    float sc1 = c1;
+    for (uint32_t d = threadIdx.x; d < hidden; d += 256u) {
+        float xv = row[d];
+        xv = fmaf(-sc0, v0[d], xv);
+        xv = fmaf(-sc1, v1[d], xv);
+        row[d] = xv;
+    }
+}
+
 #include "gguf_moe_prefill_wmma.hip"

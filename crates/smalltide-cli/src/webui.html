@@ -79,6 +79,14 @@ code, pre, .mono { font-family: var(--mono); font-size: 12.5px; }
 .ctl-grp { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .ctl-grp select, .ctl-grp input { background: var(--field-lo); border: 1px solid var(--rule-2); border-radius: 5px; padding: 3px 8px; color: var(--ink); font-size: 13px; }
 .ctl-grp input[type="number"] { width: 82px; }
+.ablate-switch { cursor: pointer; user-select: none; padding: 2px 9px 2px 6px; border: 1px solid var(--rule-2); border-radius: 999px; background: var(--field-lo); }
+.ablate-switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.ablate-switch .sw-track { position: relative; width: 30px; height: 17px; border-radius: 999px; background: var(--rule); transition: background .15s; flex: none; }
+.ablate-switch .sw-thumb { position: absolute; top: 2px; left: 2px; width: 13px; height: 13px; border-radius: 50%; background: var(--ink); transition: transform .15s; }
+.ablate-switch input:checked + .sw-track { background: var(--miss); }
+.ablate-switch input:checked + .sw-track .sw-thumb { transform: translateX(13px); }
+.ablate-switch input:checked ~ #ablate-label { color: var(--ink); }
+.ablate-switch input:disabled ~ * { opacity: .5; cursor: not-allowed; }
 .metrics-strip { margin-left: auto; display: flex; flex-wrap: wrap; gap: 12px; font-size: 12.5px; color: var(--muted); font-family: var(--mono); }
 .metrics-strip b { color: var(--ink); font-weight: 500; }
 
@@ -206,10 +214,18 @@ table.tbl th { color: var(--muted); font-weight: 500; }
           </select>
         </label>
         <label class="ctl-grp">Temp
-          <input id="chat-temp" type="number" min="0" max="2" step="0.05" value="0.7">
+          <input id="chat-temp" type="number" min="0" max="2" step="0.05" value="0.85">
+        </label>
+        <label class="ctl-grp" title="Repetition penalty (1.05-1.12 prevents loops and word-salad)">Rep
+          <input id="chat-rep" type="number" min="1" max="1.5" step="0.02" value="1.08">
         </label>
         <label class="ctl-grp">Max tokens
           <input id="chat-max-tokens" type="number" min="16" max="262144" step="128" value="4096">
+        </label>
+        <label class="ctl-grp ablate-switch" id="ablate-wrap" hidden title="Runtime dual-direction refusal projection (weights untouched; clears KV prefix cache on toggle). Keep temp >= 0.6 (avoid temp=0 with thinking).">
+          <input type="checkbox" id="chat-ablate" role="switch">
+          <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
+          <span id="ablate-label">Ablate</span>
         </label>
         <button type="button" class="btn sm" id="chat-clear">New Chat</button>
         <div class="metrics-strip">
@@ -405,6 +421,7 @@ const ui = {
   currentFsPath: "",
   currentFsParent: null,
   mapLoaded: false,
+  syncedEffort: false,
 };
 
 function fmtBytes(b) {
@@ -471,23 +488,40 @@ async function refreshStatus() {
       const m = d.ready;
       const fn = (m.gguf_path || m.source || "model").split(/[\\/]/).pop();
       const ctxK = Math.round((m.max_ctx || 0) / 1024);
-      $("state-text").textContent = `Ready · ${fn} · ${ctxK}K ${m.kv_fmt}${m.spec ? " · DFlash2" : ""}`;
+      $("state-text").textContent = `Ready · ${fn} · ${ctxK}K ${m.kv_fmt}${m.spec ? " · DFlash2" : ""}${m.ablate_enabled ? " · Ablate ON" : ""}`;
       $("chat-standby-banner").hidden = true;
       if (m.gguf_path && !$("cfg-gguf").value) $("cfg-gguf").value = m.gguf_path;
       if (m.dflash2_dir && !$("cfg-dflash").value) $("cfg-dflash").value = m.dflash2_dir;
+      if (!ui.syncedEffort && m.reasoning_effort && ["low", "medium", "high"].includes(m.reasoning_effort)) {
+        $("chat-effort").value = m.reasoning_effort;
+        ui.syncedEffort = true;
+      }
+      const abWrap = $("ablate-wrap");
+      const abBox = $("chat-ablate");
+      if (m.ablate_available) {
+        abWrap.hidden = false;
+        abBox.checked = Boolean(m.ablate_enabled);
+        abBox.disabled = ui.busyChat;
+        abWrap.title = `Runtime refusal projection (${m.ablate_fitted_on || "matched bank"}, ${m.ablate_n_steered || 19} visits, scale ${m.ablate_scale ?? 1.0}) — weights untouched. Keep temp >= 0.6 (avoid temp=0 with thinking).`;
+      } else {
+        abWrap.hidden = true;
+      }
     } else if (ui.state === "loading" && d.loading) {
       const fn = (d.loading.gguf_path || "model").split(/[\\/]/).pop();
       $("state-text").textContent = `Loading ${fn}…`;
       $("chat-standby-banner").hidden = false;
       $("chat-standby-msg").textContent = `Loading ${fn} into VRAM… chat unlocks automatically when ready.`;
+      $("ablate-wrap").hidden = true;
     } else if (ui.state === "error") {
       $("state-text").textContent = "Error";
       $("chat-standby-banner").hidden = false;
       $("chat-standby-msg").textContent = "Model load error: " + (d.error || "unknown error");
+      $("ablate-wrap").hidden = true;
     } else {
       $("state-text").textContent = "Standby (no model)";
       $("chat-standby-banner").hidden = false;
       $("chat-standby-msg").textContent = "Server is in standby mode. Pick and load a GGUF model in Models & Config.";
+      $("ablate-wrap").hidden = true;
     }
 
     updateSnippets(d.server);
@@ -601,6 +635,42 @@ $("chat-stop").addEventListener("click", () => {
   if (ui.abortCtrl) ui.abortCtrl.abort();
 });
 
+$("chat-ablate").addEventListener("change", async ev => {
+  const box = ev.target;
+  const want = Boolean(box.checked);
+  if (ui.busyChat) {
+    box.checked = !want;
+    return;
+  }
+  box.disabled = true;
+  try {
+    const r = await fetch("/api/engine/ablate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: want }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      box.checked = !want;
+      showChatError((d.error && d.error.message) || "Failed to toggle ablation");
+    } else {
+      if (want) {
+        const tv = parseFloat($("chat-temp").value);
+        if (!Number.isFinite(tv) || tv < 0.8) $("chat-temp").value = "0.85";
+        const rv = parseFloat($("chat-rep").value);
+        if (!Number.isFinite(rv) || rv < 1.05) $("chat-rep").value = "1.08";
+        if ($("chat-effort").value === "low") $("chat-effort").value = "medium";
+      }
+      await refreshStatus();
+    }
+  } catch (err) {
+    box.checked = !want;
+    showChatError(String(err));
+  } finally {
+    box.disabled = ui.busyChat;
+  }
+});
+
 $("chat-input").addEventListener("keydown", ev => {
   if (ev.key === "Enter" && !ev.shiftKey) {
     ev.preventDefault();
@@ -624,6 +694,7 @@ $("chat-form").addEventListener("submit", async ev => {
   ui.abortCtrl = new AbortController();
   $("chat-send").disabled = true;
   $("chat-stop").disabled = false;
+  $("chat-ablate").disabled = true;
 
   let accText = "";
   let accThink = "";
@@ -642,7 +713,8 @@ $("chat-form").addEventListener("submit", async ev => {
         messages: ui.history,
         stream: true,
         reasoning_effort: $("chat-effort").value,
-        temperature: parseFloat($("chat-temp").value) || 0.7,
+        temperature: (() => { const v = parseFloat($("chat-temp").value); return Number.isFinite(v) ? v : 0.85; })(),
+        repetition_penalty: (() => { const v = parseFloat($("chat-rep").value); return Number.isFinite(v) ? v : 1.08; })(),
         max_tokens: parseInt($("chat-max-tokens").value, 10) || 4096,
       }),
     });
@@ -741,6 +813,7 @@ $("chat-form").addEventListener("submit", async ev => {
     ui.abortCtrl = null;
     $("chat-send").disabled = false;
     $("chat-stop").disabled = true;
+    $("chat-ablate").disabled = false;
   }
 });
 
@@ -835,7 +908,7 @@ async function inspectModel() {
 
     const meta = el("div", "guide-note");
     meta.style.margin = "8px 0";
-    meta.textContent = `Arch: ${d.arch} · Tensors: ${d.tensor_count} · lm_head: ${d.lm_head_type} · MoE w13: [${(d.w13_types || []).join(", ")}] · w2: [${(d.w2_types || []).join(", ")}] · Experts: ${fmtBytes(d.experts_bytes)} · Dense est: ${fmtBytes(d.dense_vram_est_bytes)}`;
+    meta.textContent = `Arch: ${d.arch} · Tensors: ${d.tensor_count} · lm_head: ${d.lm_head_type} · MoE w13: [${(d.w13_types || []).join(", ")}] · w2: [${(d.w2_types || []).join(", ")}] · Experts: ${fmtBytes(d.experts_bytes)} · Dense est: ${fmtBytes(d.dense_vram_est_bytes)}${d.ablate_gguf ? " · Refusal bank: matched" : ""}`;
     box.appendChild(meta);
 
     if (d.recommended_preset) {
@@ -1076,6 +1149,7 @@ async function refreshTelemetry() {
       ["Last Decode", stats.last_decode_tok_s ? Number(stats.last_decode_tok_s).toFixed(1) + " tok/s" : "—"],
       ["Last Prefill", stats.last_prefill_tok_s ? Number(stats.last_prefill_tok_s).toFixed(0) + " tok/s" : "—"],
       ["Drafter", stats.drafter || "none"],
+      ["Ablation", stats.ablate && stats.ablate.available ? `${stats.ablate.enabled ? "ON" : "OFF"} (${stats.ablate.n_steered} visits, scale ${stats.ablate.scale ?? 1.0})` : "unavailable"],
       ["KV Cache", stats.kv_max_ctx ? `${Math.round(stats.kv_max_ctx / 1024)}K (${Number(stats.kv_vram_gib || 0).toFixed(2)} GiB)` : "—"],
       ["VRAM Free / Total", stats.vram_total_gib ? `${Number(stats.vram_free_gib || 0).toFixed(2)} / ${Number(stats.vram_total_gib).toFixed(2)} GiB` : (hw.total_vram_gib ? `${hw.free_vram_gib.toFixed(2)} / ${hw.total_vram_gib.toFixed(2)} GiB` : "—")],
     ];

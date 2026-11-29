@@ -127,6 +127,9 @@ Point OpenCode (or any OpenAI-compatible client) to `http://127.0.0.1:8890/v1` u
 
 Sampling and reasoning options supported in `.env` and API requests: `top_k=0`, `min_p`, `SMALLTIDE_REASONING_EFFORT`, `SMALLTIDE_REASONING_EFFORT_OVERRIDE`, and `SMALLTIDE_REASONING_PRESERVE`.
 
+- **Server-side tool-call loop guard (`SMALLTIDE_TOOL_LOOP_DETECT=1`):** deduplicates identical intra-turn calls, caps per-turn tool calls (`SMALLTIDE_MAX_TOOL_CALLS_PER_TURN=16`), and breaks cross-turn exact or ping-pong agentic loops (`SMALLTIDE_TOOL_LOOP_NUDGE=3`, `SMALLTIDE_TOOL_LOOP_BREAK=5`) while preserving the KV prefix cache.
+- **Optional runtime refusal ablation (weights untouched):** auto-discovers a matching Apache-2.0 `controlvector` GGUF (`<stem>-refusal-direction.gguf`, e.g. from `alesha-pro/Inkling-2-Mini-GSQ-RCO-Uncensored-GGUF`) in `models/refusal-directions/` (or via `SMALLTIDE_ABLATE_GGUF`). Defaults **OFF** (`SMALLTIDE_ABLATE=0`), exposes a conditional `Ablate` toggle in the WebUI (`POST /api/engine/ablate`), and supports per-request `"ablate": true|false` overrides on `/v1/chat/completions` (keep `temp >= 0.6` when ON with thinking).
+
 ---
 
 ## Building from source

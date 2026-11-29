@@ -53,6 +53,12 @@ pub struct ModelInfo {
     pub vram_total_gib: Option<f64>,
     pub load_secs: f64,
     pub reasoning_effort: String,
+    pub ablate_available: bool,
+    pub ablate_enabled: bool,
+    pub ablate_fitted_on: Option<String>,
+    pub ablate_scale: Option<f32>,
+    pub ablate_n_steered: Option<usize>,
+    pub ablate_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -242,9 +248,16 @@ enum EngineCommand {
         stop_strings: Vec<String>,
         cache_prompt: bool,
         learn_routing: bool,
+        ablate: Option<bool>,
+        disallow_tool_calls: bool,
+        tool_loop_break_note: Option<String>,
         /// Chat only: the prompt's images, in the order of their placeholders.
         images: Vec<crate::image::Prepared>,
         event_tx: Sender<StreamEvent>,
+    },
+    SetAblate {
+        enabled: bool,
+        reply_tx: Sender<std::result::Result<Value, (u16, String)>>,
     },
     GetStats {
         reply_tx: Sender<Value>,
@@ -298,6 +311,8 @@ struct ChatCompletionReq {
     /// (for test and benchmark prompts, which would otherwise pull the placement towards themselves).
     learn_routing: Option<bool>,
     #[serde(default)]
+    ablate: Option<bool>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     stop: Option<Value>,
@@ -324,6 +339,8 @@ struct CompletionReq {
     /// `false`: this request's routing is not added to the routing history that places experts
     /// (for test and benchmark prompts, which would otherwise pull the placement towards themselves).
     learn_routing: Option<bool>,
+    #[serde(default)]
+    ablate: Option<bool>,
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
@@ -435,13 +452,214 @@ fn default_repetition_penalty() -> f32 {
     env_f32("SMALLTIDE_DEFAULT_REPETITION_PENALTY", 1.0)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolLoopAction {
+    SoftNudge {
+        kind: &'static str,
+        repeats: usize,
+        summary: String,
+    },
+    HardBreak {
+        kind: &'static str,
+        repeats: usize,
+        summary: String,
+    },
+}
+
+fn tool_loop_detect_enabled() -> bool {
+    env_truthy("SMALLTIDE_TOOL_LOOP_DETECT", true)
+}
+
+fn tool_loop_nudge_threshold() -> usize {
+    env_usize_opt("SMALLTIDE_TOOL_LOOP_NUDGE", 3).max(2)
+}
+
+fn tool_loop_break_threshold() -> usize {
+    let nudge = tool_loop_nudge_threshold();
+    env_usize_opt("SMALLTIDE_TOOL_LOOP_BREAK", 5).max(nudge + 1)
+}
+
+fn max_tool_calls_per_turn() -> usize {
+    env_usize_opt("SMALLTIDE_MAX_TOOL_CALLS_PER_TURN", 16)
+}
+
+fn sort_json_value(v: &Value) -> Value {
+    match v {
+        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_value).collect()),
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (k, val) in entries {
+                out.insert(k.clone(), sort_json_value(val));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn canonicalize_tool_args_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "{}".to_string();
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => serde_json::to_string(&sort_json_value(&v)).unwrap_or_else(|_| trimmed.to_string()),
+        Err(_) => trimmed.to_string(),
+    }
+}
+
+fn tool_call_signature(name: &str, args_str: &str) -> String {
+    format!("{name}\0{}", canonicalize_tool_args_str(args_str))
+}
+
+fn ojson_to_value(v: &OJson) -> Value {
+    match v {
+        OJson::Null => Value::Null,
+        OJson::Bool(b) => Value::Bool(*b),
+        OJson::Int(s) => s
+            .parse::<i64>()
+            .map(|i| Value::Number(i.into()))
+            .or_else(|_| s.parse::<u64>().map(|u| Value::Number(u.into())))
+            .unwrap_or_else(|_| Value::String(s.clone())),
+        OJson::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        OJson::Str(s) => Value::String(s.clone()),
+        OJson::Arr(a) => Value::Array(a.iter().map(ojson_to_value).collect()),
+        OJson::Obj(kv) => {
+            let mut m = serde_json::Map::new();
+            for (k, val) in kv {
+                m.insert(k.clone(), ojson_to_value(val));
+            }
+            Value::Object(m)
+        }
+    }
+}
+
+fn canonicalize_ojson_args(v: &OJson) -> String {
+    match v {
+        OJson::Str(s) => canonicalize_tool_args_str(s),
+        OJson::Null => "{}".to_string(),
+        other => serde_json::to_string(&sort_json_value(&ojson_to_value(other)))
+            .unwrap_or_else(|_| "{}".to_string()),
+    }
+}
+
+fn detect_cross_turn_tool_loop(
+    messages: &[OJson],
+    nudge_at: usize,
+    break_at: usize,
+) -> Option<ToolLoopAction> {
+    let mut rev_turns: Vec<(String, String)> = Vec::new();
+    for m in messages.iter().rev() {
+        let role = m.get("role").and_then(OJson::as_str).unwrap_or("");
+        match role {
+            "user" => break,
+            "tool" | "system" | "developer" => continue,
+            "assistant" => {
+                let Some(OJson::Arr(calls)) = m.get("tool_calls").filter(|v| v.truthy()) else {
+                    break;
+                };
+                if calls.is_empty() {
+                    break;
+                }
+                let mut sigs = Vec::with_capacity(calls.len());
+                let mut first_name = String::new();
+                for tc in calls {
+                    let Some(fn_) = tc.get("function") else { continue };
+                    let name = fn_.get("name").and_then(OJson::as_str).unwrap_or("");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if first_name.is_empty() {
+                        first_name = name.to_string();
+                    }
+                    let args_can = fn_
+                        .get("arguments")
+                        .map(canonicalize_ojson_args)
+                        .unwrap_or_else(|| "{}".to_string());
+                    sigs.push(format!("{name}\0{args_can}"));
+                }
+                if sigs.is_empty() {
+                    break;
+                }
+                sigs.sort();
+                let summary = if sigs.len() > 1 {
+                    format!("{first_name}+{}", sigs.len() - 1)
+                } else {
+                    first_name
+                };
+                rev_turns.push((sigs.join("\x1f"), summary));
+            }
+            _ => continue,
+        }
+    }
+    if rev_turns.len() < 2 {
+        return None;
+    }
+    rev_turns.reverse();
+    let n = rev_turns.len();
+
+    // 1. Exact repeat streak at the tail of the current user turn.
+    let last_sig = &rev_turns[n - 1].0;
+    let streak = rev_turns.iter().rev().take_while(|(s, _)| s == last_sig).count();
+    let summary = rev_turns[n - 1].1.clone();
+    if streak >= break_at {
+        return Some(ToolLoopAction::HardBreak {
+            kind: "exact_repeat",
+            repeats: streak,
+            summary,
+        });
+    }
+    if streak >= nudge_at {
+        return Some(ToolLoopAction::SoftNudge {
+            kind: "exact_repeat",
+            repeats: streak,
+            summary,
+        });
+    }
+
+    // 2. Two-step ping-pong cycle (A, B, A, B, ...) with A != B.
+    if n >= 4 {
+        let a = &rev_turns[n - 2].0;
+        let b = &rev_turns[n - 1].0;
+        if a != b {
+            let mut cycles = 1usize;
+            let mut i = n - 2;
+            while i >= 2 && rev_turns[i - 2].0 == *a && rev_turns[i - 1].0 == *b {
+                cycles += 1;
+                i -= 2;
+            }
+            let cyc_summary = format!("{} <-> {}", rev_turns[n - 2].1, rev_turns[n - 1].1);
+            if cycles >= 3 {
+                return Some(ToolLoopAction::HardBreak {
+                    kind: "ping_pong_cycle",
+                    repeats: cycles,
+                    summary: cyc_summary,
+                });
+            }
+            if cycles >= 2 {
+                return Some(ToolLoopAction::SoftNudge {
+                    kind: "ping_pong_cycle",
+                    repeats: cycles,
+                    summary: cyc_summary,
+                });
+            }
+        }
+    }
+
+    None
+}
+
 fn render_chat_request_with(
     body: &OJson,
     default_effort: Option<&OJson>,
     override_effort: bool,
     preserve_reasoning: bool,
-) -> Result<(String, Option<String>, bool, Vec<OJson>), String> {
-    let messages = match body.get("messages") {
+) -> Result<(String, Option<String>, bool, Vec<OJson>, Option<ToolLoopAction>), String> {
+    let mut messages = match body.get("messages") {
         Some(OJson::Arr(m)) if !m.is_empty() => m.clone(),
         _ => return Err("`messages` must be a non-empty list".into()),
     };
@@ -474,6 +692,36 @@ fn render_chat_request_with(
             forced = Some(name.to_string());
         }
     }
+    let tool_loop = if tool_loop_detect_enabled() && forced.is_none() && use_tools.is_some() {
+        detect_cross_turn_tool_loop(&messages, tool_loop_nudge_threshold(), tool_loop_break_threshold())
+    } else {
+        None
+    };
+    match &tool_loop {
+        Some(ToolLoopAction::SoftNudge { kind, repeats, summary }) => {
+            messages.push(OJson::Obj(vec![
+                ("role".into(), OJson::Str("system".into())),
+                (
+                    "content".into(),
+                    OJson::Str(format!(
+                        "[Tool-loop guard] You have repeated the same tool call pattern ({kind}, {repeats}x: {summary}). Do not repeat identical tool calls; try a different approach or explain the blocker directly."
+                    )),
+                ),
+            ]));
+        }
+        Some(ToolLoopAction::HardBreak { kind, repeats, summary }) => {
+            messages.push(OJson::Obj(vec![
+                ("role".into(), OJson::Str("system".into())),
+                (
+                    "content".into(),
+                    OJson::Str(format!(
+                        "[Tool-loop guard] Tool calling is paused for this turn because the same tool call pattern repeated ({kind}, {repeats}x: {summary}). Do not call any tools; explain the blocker or summarize your findings directly to the user."
+                    )),
+                ),
+            ]));
+        }
+        None => {}
+    }
     let req_effort = body.get("reasoning_effort").filter(|v| !matches!(v, OJson::Null));
     let effort = if override_effort {
         default_effort.or(req_effort)
@@ -487,12 +735,12 @@ fn render_chat_request_with(
         prompt.push_str(&format!("<|message_model|>{}<|content_invoke_tool_json|>", chat_format::guard_text(n)));
     }
     let single = forced.is_some() || matches!(body.get("parallel_tool_calls"), Some(OJson::Bool(false)));
-    Ok((prompt, forced, single, images))
+    Ok((prompt, forced, single, images, tool_loop))
 }
 
 /// Renders a chat request (messages, tools, tool_choice, reasoning_effort) with the exact
 /// chat template. Returns the prompt and the forced tool name, if `tool_choice` names one.
-fn render_chat_request(body: &OJson, shared: &SharedServerState) -> Result<(String, Option<String>, bool, Vec<OJson>), String> {
+fn render_chat_request(body: &OJson, shared: &SharedServerState) -> Result<(String, Option<String>, bool, Vec<OJson>, Option<ToolLoopAction>), String> {
     let runtime_effort = shared.reasoning_effort.read().unwrap().as_ref().map(|s| {
         let t = s.trim();
         if let Ok(n) = t.parse::<f64>() {
@@ -691,6 +939,13 @@ pub fn run_serve(args: &[String]) {
         default_min_p(),
         default_repetition_penalty()
     );
+    println!(
+        "[tool-loop-detect] enabled={} nudge={} break={} max_calls_per_turn={}",
+        tool_loop_detect_enabled(),
+        tool_loop_nudge_threshold(),
+        tool_loop_break_threshold(),
+        max_tool_calls_per_turn()
+    );
     println!("  GET  http://127.0.0.1:{port}/              (FullTide Web UI)");
     println!("  GET  http://127.0.0.1:{port}/expert-map");
     println!("  GET  http://127.0.0.1:{port}/health");
@@ -853,6 +1108,12 @@ struct ActiveReq {
     loop_scan_start: usize,
     thinking_loop_exited: bool,
     pending_thinking_exit: Option<LoopHit>,
+    /// Server-side intra-turn & cross-turn tool-call loop guards.
+    tool_loop_detect: bool,
+    seen_tool_calls: std::collections::HashSet<String>,
+    max_tool_calls_per_turn: usize,
+    disallow_tool_calls: bool,
+    tool_loop_break_note: Option<String>,
 }
 
 impl ActiveReq {
@@ -889,6 +1150,45 @@ impl ActiveReq {
                     self.event_tx.send(StreamEvent::Delta { channel: OutputChannel::Thinking, text: t }).is_ok()
                 }
                 AnswerEvent::ToolCall { name, arguments } => {
+                    if self.disallow_tool_calls {
+                        eprintln!(
+                            "[tool-loop-detect] lane {}: blocked tool call `{name}` under hard-break mode",
+                            self.lane
+                        );
+                        if self.log_text == 0 {
+                            let note = self.tool_loop_break_note.clone().unwrap_or_else(|| {
+                                "[Tool-loop guard] Stopped repeated tool-calling loop. Please review the previous tool output or adjust the request.".into()
+                            });
+                            self.log_out(&note, false);
+                            let _ = self.event_tx.send(StreamEvent::Delta {
+                                channel: OutputChannel::Text,
+                                text: note,
+                            });
+                        }
+                        self.finish_reason = "stop";
+                        return false;
+                    }
+                    if self.tool_loop_detect {
+                        let sig = tool_call_signature(&name, &arguments);
+                        if !self.seen_tool_calls.insert(sig) {
+                            eprintln!(
+                                "[tool-loop-detect] lane {}: suppressed duplicate intra-turn tool call `{name}` after {} unique call(s); stopping turn",
+                                self.lane,
+                                self.n_tool_calls
+                            );
+                            self.finish_reason = "stop";
+                            return false;
+                        }
+                        if self.max_tool_calls_per_turn > 0 && self.n_tool_calls >= self.max_tool_calls_per_turn {
+                            eprintln!(
+                                "[tool-loop-detect] lane {}: reached max_tool_calls_per_turn ({}); stopping turn",
+                                self.lane,
+                                self.max_tool_calls_per_turn
+                            );
+                            self.finish_reason = "stop";
+                            return false;
+                        }
+                    }
                     let index = self.n_tool_calls;
                     self.n_tool_calls += 1;
                     let ok = self
@@ -1205,6 +1505,7 @@ fn init_loaded_worker_state(
         .unwrap()
         .clone()
         .unwrap_or_else(|| "medium".into());
+    let ab_ref = engine.ablation.as_ref();
     let model_info = ModelInfo {
         source: if is_gguf { "gguf".into() } else { "stide".into() },
         gguf_path: s.gguf_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -1220,6 +1521,12 @@ fn init_loaded_worker_state(
         vram_total_gib: dev_info.as_ref().map(|d| d.total_vram_bytes as f64 / gib),
         load_secs,
         reasoning_effort: effort,
+        ablate_available: ab_ref.is_some(),
+        ablate_enabled: ab_ref.is_some_and(|a| a.enabled),
+        ablate_fitted_on: ab_ref.map(|a| a.fitted_on.clone()),
+        ablate_scale: ab_ref.map(|a| a.scale),
+        ablate_n_steered: ab_ref.map(|a| a.n_steered),
+        ablate_path: ab_ref.map(|a| a.path.to_string_lossy().into_owned()),
     };
 
     let boxed = Box::new(LoadedWorkerState {
@@ -1278,6 +1585,33 @@ fn drop_loaded_worker_state(
         drop(st);
     }
     *shared.hardware.lock().unwrap() = crate::webui::HardwareInfo::probe();
+}
+
+/// Switches the active engine ablation mode and clears KV/prefix state so stale un-ablated or
+/// ablated KV entries are never reused across modes. Does not mutate the server/WebUI default.
+fn sync_engine_ablation_mode(
+    engine: &mut Inkling2Engine<HipBackend>,
+    pc: &mut PrefixCache<SeqSnapshot>,
+    drafter_pos: &mut [Option<usize>],
+    n_lanes: usize,
+    enabled: bool,
+    source_tag: &str,
+) {
+    if engine.ablation_enabled() == enabled {
+        return;
+    }
+    engine.set_ablation_enabled(enabled);
+    pc.clear();
+    let _ = engine.free_snapshots(pc.drain_pool());
+    for l in 0..n_lanes {
+        engine.select_lane(l);
+        let _ = engine.reset_sequence();
+    }
+    drafter_pos.fill(None);
+    println!(
+        "[ablate] {source_tag} -> {} (prefix cache cleared)",
+        if enabled { "ON" } else { "OFF" }
+    );
 }
 
 /// Engine worker: manages `Option<Box<LoadedWorkerState>>` (Standby / Loading / Ready / Error)
@@ -1512,7 +1846,7 @@ fn engine_worker_loop(
                         "live_tokens": st.pc.live.iter().map(|l| l.len()).collect::<Vec<_>>(),
                         "snapshot_mib": engine.snapshot_bytes() as f64 / (1024.0 * 1024.0),
                     });
-                    let stats = json!({
+                    let mut stats = json!({
                         "model": SERVED_MODEL_NAME,
                         "state": "ready",
                         "ready": true,
@@ -1555,6 +1889,14 @@ fn engine_worker_loop(
                         "kv_vram_gib": engine.kv_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                         "vram_free_gib": vram_info.as_ref().map(|d| d.free_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                         "vram_total_gib": vram_info.as_ref().map(|d| d.total_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                    });
+                    stats["ablate"] = json!({
+                        "available": engine.has_ablation(),
+                        "enabled": st.model_info.ablate_enabled,
+                        "active": engine.ablation_enabled(),
+                        "fitted_on": engine.ablation.as_ref().map(|a| a.fitted_on.as_str()),
+                        "scale": engine.ablation.as_ref().map(|a| a.scale),
+                        "n_steered": engine.ablation.as_ref().map(|a| a.n_steered),
                     });
                     let _ = reply_tx.send(stats);
                 }
@@ -1615,6 +1957,41 @@ fn engine_worker_loop(
                         "rescue": crate::expert_map::rescue_json(&s.rescue_snapshot()),
                     }));
                 }
+                EngineCommand::SetAblate { enabled, reply_tx } => {
+                    let Some(st) = loaded.as_mut() else {
+                        let _ = reply_tx.send(Err((400, "No model is loaded (standby).".into())));
+                        continue;
+                    };
+                    if !st.engine.has_ablation() {
+                        let _ = reply_tx.send(Err((400, "No refusal-direction bank is loaded for this model.".into())));
+                        continue;
+                    }
+                    if st.active.iter().any(|a| a.is_some()) {
+                        let _ = reply_tx.send(Err((409, "Cannot toggle ablation while a generation is in progress; wait or press Stop.".into())));
+                        continue;
+                    }
+                    st.model_info.ablate_enabled = enabled;
+                    *shared.lifecycle.lock().unwrap() = ServerLifecycle::Ready {
+                        model_info: st.model_info.clone(),
+                    };
+                    sync_engine_ablation_mode(
+                        &mut st.engine,
+                        &mut st.pc,
+                        &mut st.drafter_pos,
+                        st.n_lanes,
+                        enabled,
+                        "server default",
+                    );
+                    let ab = st.engine.ablation.as_ref().unwrap();
+                    let _ = reply_tx.send(Ok(json!({
+                        "ok": true,
+                        "ablate_available": true,
+                        "ablate_enabled": st.model_info.ablate_enabled,
+                        "fitted_on": ab.fitted_on,
+                        "scale": ab.scale,
+                        "n_steered": ab.n_steered,
+                    })));
+                }
                 EngineCommand::Generate { event_tx, .. } if loaded.is_none() => {
                     let _ = event_tx.send(StreamEvent::BadRequest {
                         code: "model_not_loaded",
@@ -1631,7 +2008,10 @@ fn engine_worker_loop(
     }
 }
 
-fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDeque<EngineCommand>) {
+fn step_loaded(
+    st: &mut LoadedWorkerState,
+    queue: &mut std::collections::VecDeque<EngineCommand>,
+) {
     let LoadedWorkerState {
         engine,
         tok,
@@ -1661,7 +2041,7 @@ fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDequ
         lane_cacheable,
         lane_last_used,
         lane_use_tick,
-        model_info: _,
+        model_info,
     } = st;
     let n_lanes = *n_lanes;
     let max_lane_ctx = *max_lane_ctx;
@@ -1683,9 +2063,11 @@ fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDequ
             pc.invalidate(l);
         }
         // 2. Admission: at most one queued request per round (its prefill pauses the others).
-        if let Some(EngineCommand::Generate { .. }) = queue.front() {
+        if let Some(EngineCommand::Generate { ablate, .. }) = queue.front() {
+            let want = ablate.unwrap_or(model_info.ablate_enabled);
+            let need_ablate_switch = engine.has_ablation() && want != engine.ablation_enabled();
             let free: Vec<usize> = (0..n_lanes).filter(|&l| active[l].is_none()).collect();
-            if !free.is_empty() {
+            if !(need_ablate_switch && active.iter().any(|a| a.is_some())) && !free.is_empty() {
                 let Some(EngineCommand::Generate {
                     prompt_text,
                     is_chat,
@@ -1696,12 +2078,26 @@ fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDequ
                     stop_strings,
                     cache_prompt,
                     learn_routing,
+                    ablate,
+                    disallow_tool_calls,
+                    tool_loop_break_note,
                     images,
                     event_tx,
                 }) = queue.pop_front()
                 else {
                     unreachable!()
                 };
+                let want = ablate.unwrap_or(model_info.ablate_enabled);
+                if engine.has_ablation() && want != engine.ablation_enabled() {
+                    sync_engine_ablation_mode(
+                        engine,
+                        pc,
+                        drafter_pos,
+                        n_lanes,
+                        want,
+                        if ablate.is_some() { "per-request override" } else { "restore server default" },
+                    );
+                }
                 // A chat prompt's caller text is guarded: control tokens typed or quoted in a
                 // message (a fetched page showing the chat template) stay plain text.
                 let ids = if is_chat { tok.encode_guarded(&prompt_text, chat_format::TEXT_GUARD) } else { tok.encode(&prompt_text) };
@@ -1744,6 +2140,9 @@ fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDequ
                             stop_strings,
                             cache_prompt,
                             learn_routing,
+                            ablate,
+                            disallow_tool_calls,
+                            tool_loop_break_note,
                             images,
                             event_tx,
                         });
@@ -1803,6 +2202,7 @@ fn step_loaded(st: &mut LoadedWorkerState, queue: &mut std::collections::VecDequ
                         if let Some(req) = admit(
                             engine, tok, pc, lane, plan, prompt_ids, is_chat, forced_tool,
                             single_tool_call, max_tokens, sampling, stop_strings, cache_prompt, learn_routing,
+                            disallow_tool_calls, tool_loop_break_note,
                             drafter_coherent_in, event_tx, last_prefill_tok_s, last_prefill_info,
                             vision.as_ref(), &images, &image_starts,
                         ) {
@@ -2427,6 +2827,8 @@ fn admit(
     stop_strings: Vec<String>,
     cache_prompt: bool,
     learn_routing: bool,
+    disallow_tool_calls: bool,
+    tool_loop_break_note: Option<String>,
     drafter_coherent: bool,
     event_tx: Sender<StreamEvent>,
     last_prefill_tok_s: &mut f64,
@@ -2664,6 +3066,11 @@ fn admit(
         loop_scan_start: 0,
         thinking_loop_exited: false,
         pending_thinking_exit: None,
+        tool_loop_detect: is_chat && tool_loop_detect_enabled(),
+        seen_tool_calls: std::collections::HashSet::new(),
+        max_tool_calls_per_turn: max_tool_calls_per_turn(),
+        disallow_tool_calls,
+        tool_loop_break_note,
     })
 }
 
@@ -2709,6 +3116,11 @@ fn write_html_response(stream: &mut TcpStream, page: &str) {
 #[derive(Deserialize)]
 struct InspectModelReq {
     gguf_path: String,
+}
+
+#[derive(Deserialize)]
+struct AblateReq {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -3005,6 +3417,38 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                 Err(_) => write_json_response(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": {"message": "engine worker disconnected"}})),
             }
         }
+        ("POST", "/api/engine/ablate") => {
+            let req: AblateReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            let (tx, rx) = mpsc::channel();
+            if cmd_tx.send(EngineCommand::SetAblate { enabled: req.enabled, reply_tx: tx }).is_err() {
+                write_json_response(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": {"message": "engine worker down"}}));
+                return;
+            }
+            match rx.recv() {
+                Ok(Ok(v)) => write_json_response(&mut stream, "200 OK", &v),
+                Ok(Err((409, msg))) => write_json_response(
+                    &mut stream,
+                    "409 Conflict",
+                    &json!({"ok": false, "error": {"message": msg, "type": "conflict"}}),
+                ),
+                Ok(Err((_, msg))) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"ok": false, "error": {"message": msg, "type": "invalid_request_error"}}),
+                ),
+                Err(_) => write_json_response(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": {"message": "engine worker disconnected"}})),
+            }
+        }
         ("POST", "/api/config/save") => {
             let req: crate::webui::SaveConfigReq = match serde_json::from_slice(&body) {
                 Ok(r) => r,
@@ -3179,8 +3623,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                 .map_err(|e| e.to_string())
                 .and_then(chat_format::parse_json)
                 .and_then(|b| render_chat_request(&b, &shared));
-            let rendered = rendered.and_then(|(p, f, s, parts)| prepare_images(&parts).map(|im| (p, f, s, im)));
-            let (prompt_text, forced_tool, single_tool_call, images) = match rendered {
+            let rendered = rendered.and_then(|(p, f, s, parts, tl)| prepare_images(&parts).map(|im| (p, f, s, im, tl)));
+            let (prompt_text, forced_tool, single_tool_call, images, tool_loop) = match rendered {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("[bad-request] /v1/chat/completions render failed: {e}");
@@ -3195,13 +3639,35 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             // No limit given: like OpenAI, generate until the answer ends or the lane's context is
             // full (a thinking model can spend hundreds of tokens before its answer starts).
             let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(default_max_tokens());
-            let sampling = SamplingParams {
+            let mut sampling = SamplingParams {
                 temperature: req.temperature.unwrap_or_else(default_temperature),
                 top_p: req.top_p.unwrap_or_else(default_top_p),
                 top_k: req.top_k.unwrap_or_else(default_top_k),
                 min_p: req.min_p.unwrap_or_else(default_min_p),
                 repetition_penalty: req.repetition_penalty.unwrap_or_else(default_repetition_penalty),
                 seed: unix_secs() ^ REQ_COUNTER.load(Ordering::Relaxed),
+            };
+            let (disallow_tool_calls, tool_loop_break_note) = match &tool_loop {
+                Some(ToolLoopAction::SoftNudge { kind, repeats, summary }) => {
+                    eprintln!("[tool-loop-detect] cross-turn soft nudge ({kind}, {repeats}x: {summary})");
+                    if sampling.temperature < 0.6 {
+                        sampling.temperature = 0.6;
+                    }
+                    (false, None)
+                }
+                Some(ToolLoopAction::HardBreak { kind, repeats, summary }) => {
+                    eprintln!("[tool-loop-detect] cross-turn hard break ({kind}, {repeats}x: {summary})");
+                    if sampling.temperature < 0.6 {
+                        sampling.temperature = 0.6;
+                    }
+                    (
+                        true,
+                        Some(format!(
+                            "[Tool-loop guard] Stopped repeated tool-calling loop ({kind}, {repeats}x: {summary}). Please review the previous tool output or adjust the request."
+                        )),
+                    )
+                }
+                None => (false, None),
             };
             let stop_strings = parse_stop_strings(&req.stop);
             let is_stream = req.stream.unwrap_or(false);
@@ -3220,6 +3686,9 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                     stop_strings,
                     cache_prompt: req.cache_prompt.unwrap_or(true),
                     learn_routing: req.learn_routing.unwrap_or(true),
+                    ablate: req.ablate,
+                    disallow_tool_calls,
+                    tool_loop_break_note,
                     images,
                     event_tx: ev_tx,
                 })
@@ -3510,6 +3979,9 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                     stop_strings,
                     cache_prompt: req.cache_prompt.unwrap_or(true),
                     learn_routing: req.learn_routing.unwrap_or(true),
+                    ablate: req.ablate,
+                    disallow_tool_calls: false,
+                    tool_loop_break_note: None,
                     images: Vec::new(),
                     event_tx: ev_tx,
                 })
@@ -3763,6 +4235,156 @@ mod loop_detect_tests {
         assert_eq!(detect_loop(&normal, true, false), None);
         assert_eq!(detect_loop(&normal, false, false), None);
     }
+
+    #[test]
+    fn canonicalize_tool_args_ignores_key_order_and_whitespace() {
+        let a = super::tool_call_signature("read_file", r#" { "b" : 2, "a": 1 } "#);
+        let b = super::tool_call_signature("read_file", r#"{"a":1,"b":2}"#);
+        assert_eq!(a, b);
+    }
+
+    fn tool_turn(calls: &[(&str, &str)]) -> [crate::chat_format::OJson; 2] {
+        use crate::chat_format::parse_json;
+        let tc_json: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (n, a))| {
+                format!(
+                    r#"{{"id":"c{i}","type":"function","function":{{"name":{},"arguments":{}}}}}"#,
+                    serde_json::to_string(n).unwrap(),
+                    serde_json::to_string(a).unwrap()
+                )
+            })
+            .collect();
+        let asst = parse_json(&format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{}]}}"#,
+            tc_json.join(",")
+        ))
+        .unwrap();
+        let tool = parse_json(r#"{"role":"tool","tool_call_id":"c0","content":"ok"}"#).unwrap();
+        [asst, tool]
+    }
+
+    #[test]
+    fn cross_turn_exact_repeat_nudges_then_breaks_and_resets_on_user_turn() {
+        use super::{detect_cross_turn_tool_loop, ToolLoopAction};
+        use crate::chat_format::parse_json;
+
+        let user = parse_json(r#"{"role":"user","content":"Check x"}"#).unwrap();
+        let mut msgs = vec![user.clone()];
+        for _ in 0..2 {
+            msgs.extend(tool_turn(&[("read_file", r#"{"path":"x.rs"}"#)]));
+        }
+        assert_eq!(detect_cross_turn_tool_loop(&msgs, 3, 5), None);
+
+        // 3rd identical call (with reordered keys) -> SoftNudge
+        msgs.extend(tool_turn(&[("read_file", r#"{ "path" : "x.rs" }"#)]));
+        assert_eq!(
+            detect_cross_turn_tool_loop(&msgs, 3, 5),
+            Some(ToolLoopAction::SoftNudge {
+                kind: "exact_repeat",
+                repeats: 3,
+                summary: "read_file".into(),
+            })
+        );
+
+        // 5th identical call -> HardBreak
+        msgs.extend(tool_turn(&[("read_file", r#"{"path":"x.rs"}"#)]));
+        msgs.extend(tool_turn(&[("read_file", r#"{"path":"x.rs"}"#)]));
+        assert_eq!(
+            detect_cross_turn_tool_loop(&msgs, 3, 5),
+            Some(ToolLoopAction::HardBreak {
+                kind: "exact_repeat",
+                repeats: 5,
+                summary: "read_file".into(),
+            })
+        );
+
+        // New user turn resets the window.
+        msgs.push(parse_json(r#"{"role":"user","content":"Now try y"}"#).unwrap());
+        msgs.extend(tool_turn(&[("read_file", r#"{"path":"x.rs"}"#)]));
+        assert_eq!(detect_cross_turn_tool_loop(&msgs, 3, 5), None);
+    }
+
+    #[test]
+    fn cross_turn_ping_pong_cycle_nudges_then_breaks() {
+        use super::{detect_cross_turn_tool_loop, ToolLoopAction};
+        use crate::chat_format::parse_json;
+
+        let mut msgs = vec![parse_json(r#"{"role":"user","content":"Fix bug"}"#).unwrap()];
+        msgs.extend(tool_turn(&[("read_file", r#"{"path":"a"}"#)]));
+        msgs.extend(tool_turn(&[("grep", r#"{"q":"b"}"#)]));
+        msgs.extend(tool_turn(&[("read_file", r#"{"path":"a"}"#)]));
+        assert_eq!(detect_cross_turn_tool_loop(&msgs, 3, 5), None);
+
+        msgs.extend(tool_turn(&[("grep", r#"{"q":"b"}"#)]));
+        assert_eq!(
+            detect_cross_turn_tool_loop(&msgs, 3, 5),
+            Some(ToolLoopAction::SoftNudge {
+                kind: "ping_pong_cycle",
+                repeats: 2,
+                summary: "read_file <-> grep".into(),
+            })
+        );
+
+        msgs.extend(tool_turn(&[("read_file", r#"{"path":"a"}"#)]));
+        msgs.extend(tool_turn(&[("grep", r#"{"q":"b"}"#)]));
+        assert_eq!(
+            detect_cross_turn_tool_loop(&msgs, 3, 5),
+            Some(ToolLoopAction::HardBreak {
+                kind: "ping_pong_cycle",
+                repeats: 3,
+                summary: "read_file <-> grep".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn render_chat_request_preserves_prefix_and_appends_nudge_on_loop() {
+        use super::{render_chat_request_with, ToolLoopAction};
+        use crate::chat_format::{parse_json, OJson};
+
+        let tools = r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]"#;
+        let base_body = parse_json(&format!(
+            r#"{{
+                "tools": {tools},
+                "messages": [
+                    {{"role":"system","content":"You are helpful."}},
+                    {{"role":"user","content":"Check x"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"x\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"c1","content":"ok"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"c2","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"x\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"c2","content":"ok"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+
+        let loop_body = parse_json(&format!(
+            r#"{{
+                "tools": {tools},
+                "messages": [
+                    {{"role":"system","content":"You are helpful."}},
+                    {{"role":"user","content":"Check x"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"x\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"c1","content":"ok"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"c2","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"x\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"c2","content":"ok"}},
+                    {{"role":"assistant","content":null,"tool_calls":[{{"id":"c3","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"x\"}}"}}}}]}},
+                    {{"role":"tool","tool_call_id":"c3","content":"ok"}}
+                ]
+            }}"#
+        ))
+        .unwrap();
+
+        let low = OJson::Str("low".into());
+        let (p_base, _, _, _, tl_base) = render_chat_request_with(&base_body, Some(&low), false, false).unwrap();
+        let (p_loop, _, _, _, tl_loop) = render_chat_request_with(&loop_body, Some(&low), false, false).unwrap();
+        assert_eq!(tl_base, None);
+        assert!(matches!(tl_loop, Some(ToolLoopAction::SoftNudge { repeats: 3, .. })));
+        assert!(p_loop.starts_with(&p_base), "prefix changed; prefix cache would miss");
+        assert!(p_loop.contains("[Tool-loop guard]"));
+    }
 }
 
 #[cfg(test)]
@@ -3783,7 +4405,7 @@ mod reasoning_tests {
         )
         .unwrap();
         let low = OJson::Str("low".into());
-        let (prompt, _, _, _) = render_chat_request_with(&body, Some(&low), false, false).unwrap();
+        let (prompt, _, _, _, _) = render_chat_request_with(&body, Some(&low), false, false).unwrap();
         assert!(prompt.contains("Thinking effort level: 0.2"));
         assert!(!prompt.contains("HIDDEN_HISTORY_THINKING"));
         assert!(prompt.contains("Hi!"));
@@ -3793,11 +4415,11 @@ mod reasoning_tests {
             r#"{"reasoning_effort": "high", "messages": [{"role": "user", "content": "Hi"}]}"#,
         )
         .unwrap();
-        let (p_cli, _, _, _) = render_chat_request_with(&body_high, Some(&low), false, false).unwrap();
+        let (p_cli, _, _, _, _) = render_chat_request_with(&body_high, Some(&low), false, false).unwrap();
         assert!(p_cli.contains("Thinking effort level: 0.9"));
 
         // When override=true, server default wins even if client sent "high".
-        let (p_ov, _, _, _) = render_chat_request_with(&body_high, Some(&low), true, false).unwrap();
+        let (p_ov, _, _, _, _) = render_chat_request_with(&body_high, Some(&low), true, false).unwrap();
         assert!(p_ov.contains("Thinking effort level: 0.2"));
     }
 }

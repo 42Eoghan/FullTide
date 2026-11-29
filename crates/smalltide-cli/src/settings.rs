@@ -193,6 +193,10 @@ pub struct Settings {
     pub kv_tokens_override: Option<usize>,
     /// Global KV format: false = FP8 K + FP8 V (`fp8`), true = FP8 K + Q4_asym32 V (`k8v4`).
     pub kv_v_q4: bool,
+    /// Optional explicit GGUF refusal-direction control vector (`SMALLTIDE_ABLATE_GGUF`).
+    pub ablate_gguf: Option<PathBuf>,
+    /// Initial runtime ablation state (`SMALLTIDE_ABLATE`, default `false`).
+    pub ablate_default: bool,
 }
 
 impl Settings {
@@ -240,11 +244,19 @@ impl Settings {
             Some(path) => Some(PathBuf::from(path)),
             None => Some(model_dir.join("tide_priors.json")),
         };
+        let ablate_default = match var("SMALLTIDE_ABLATE").as_deref() {
+            None => false,
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes") => true,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no") => false,
+            Some(other) => bad("SMALLTIDE_ABLATE", other, "0 | 1 | on | off | true | false"),
+        };
         Self {
             lanes: parse("SMALLTIDE_LANES", 4usize, "a lane count >= 1").max(1),
             lane_ctx: parse("SMALLTIDE_LANE_CTX", 8192usize, "a token count"),
             kv_tokens_override: None,
             kv_v_q4,
+            ablate_gguf: var("SMALLTIDE_ABLATE_GGUF").map(PathBuf::from),
+            ablate_default,
             priors_path,
             priors_update: parse::<u8>("SMALLTIDE_PRIORS_UPDATE", 1, "0 or 1") != 0,
             prior_weight: parse("SMALLTIDE_PRIOR_WEIGHT", 0.35f32, "a number >= 0"),
@@ -456,6 +468,28 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
         .map_err(|e| format!("probe GGUF VRAM bandwidth: {e}"))?;
     let n_experts_resident = pool.total_experts;
     engine.attach_gguf_experts(pool);
+
+    if let Some(ab_path) = smalltide_io::gguf_ablate::find_matching_ablation_gguf(gguf_path, s.ablate_gguf.as_deref()) {
+        match smalltide_io::gguf_ablate::AblationBankHost::load(&ab_path, cfg.hidden_size, cfg.num_logical_layers()) {
+            Ok(bank) => {
+                engine
+                    .attach_ablation(&bank, s.ablate_default)
+                    .map_err(|e| format!("upload ablation bank: {e}"))?;
+                println!(
+                    "[ablate] loaded {} (fitted_on={}, visits={}, scale={:.2}, active={})",
+                    ab_path.display(),
+                    bank.fitted_on,
+                    bank.n_steered,
+                    bank.scale,
+                    if s.ablate_default { "ON" } else { "OFF" }
+                );
+            }
+            Err(e) if s.ablate_gguf.is_some() => return Err(e),
+            Err(e) => eprintln!("[ablate] warning: ignoring {}: {e}", ab_path.display()),
+        }
+    } else if let Some(explicit) = s.ablate_gguf.as_ref() {
+        return Err(format!("SMALLTIDE_ABLATE_GGUF file not found: '{}'", explicit.display()));
+    }
 
     let lm_fmt = if engine.dense.unembed_fp8.is_q4_k {
         "Q4_K"

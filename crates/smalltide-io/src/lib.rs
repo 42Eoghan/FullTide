@@ -3,6 +3,7 @@
 
 pub mod dense_loader;
 pub mod gguf;
+pub mod gguf_ablate;
 pub mod gguf_chat;
 pub mod gguf_dense_loader;
 pub mod gguf_dequant;

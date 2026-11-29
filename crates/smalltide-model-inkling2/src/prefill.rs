@@ -419,6 +419,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         let mut nb = 0usize;
         let mut run = |eng: &mut Self, il: usize, ip: usize, nb: &mut usize, msgs: Option<DeviceBuf>| -> Result<()> {
             let routes = eng.prefill_layer(il, ip, mode, m, nb, msgs)?;
+            let cur_buf = eng.pf.as_ref().unwrap().cur;
+            eng.apply_ablation_if_active(cur_buf, m, il, s)?;
             if capture {
                 // Drafter taps: entries of logical layers 5, 23, 41 = outputs of 4, 22, 40.
                 let slot = match il { 4 => Some(0usize), 22 => Some(1), 40 => Some(2), _ => None };

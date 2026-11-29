@@ -323,6 +323,17 @@ impl<S> PrefixCache<S> {
     pub fn invalidate(&mut self, lane: usize) {
         self.live[lane].clear();
     }
+
+    /// Clears all live sequences and moves all cached snapshots into the recycle pool.
+    /// Callers must pass `self.drain_pool()` to `engine.free_snapshots(...)`.
+    pub fn clear(&mut self) {
+        for l in &mut self.live {
+            l.clear();
+        }
+        for sn in self.snaps.drain(..) {
+            self.pool.push(sn.payload);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -507,5 +518,18 @@ mod tests {
         // The first evicted payload (1) stayed in the pool and must be drained so callers free it.
         assert_eq!(pc.drain_pool(), vec![1]);
         assert!(pc.drain_pool().is_empty());
+    }
+
+    #[test]
+    fn clear_empties_live_and_recycles_all_snapshots() {
+        let mut pc: PrefixCache<u32> = PrefixCache::new(2, 4, 1000);
+        pc.live[0] = vec![1, 2, 3];
+        pc.live[1] = vec![4, 5];
+        pc.insert(0, 2, 10);
+        pc.insert(1, 2, 20);
+        pc.clear();
+        assert!(pc.live[0].is_empty() && pc.live[1].is_empty());
+        assert!(pc.snapshot_positions().is_empty());
+        assert_eq!(pc.drain_pool(), vec![10, 20]);
     }
 }

@@ -784,6 +784,20 @@ pub trait ComputeBackend: Send + Sync {
         stream: Stream,
     ) -> Result<()>;
 
+    /// Runtime dual-direction residual projection:
+    /// `x[r] -= scale * ((x[r] . v0) * v0 + (x[r] . v1) * v1)` for `r in 0..rows`.
+    #[allow(clippy::too_many_arguments)]
+    fn ablate_proj_rows_f32(
+        &self,
+        x: DeviceBuf,
+        v0: DeviceBuf,
+        v1: DeviceBuf,
+        rows: usize,
+        hidden: usize,
+        scale: f32,
+        stream: Stream,
+    ) -> Result<()>;
+
     /// Parallel partial argmax (64 blocks -> 64 `(val, idx)` pairs in `out_vals`, `out_idx`).
     fn argmax_partial_f32(
         &self,
