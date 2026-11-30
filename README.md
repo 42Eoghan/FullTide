@@ -62,7 +62,7 @@ In practice on an RX 9060 XT:
 
 | Arch | GPUs | Status |
 | --- | --- | --- |
-| `gfx1200` | Radeon RX 9060 XT 16 GB | **Verified live** on Windows 11 (Adrenalin `>= 26.10.44`): `96–107 tok/s` decode & `1,577–1,775 tok/s` prefill on `GSQ-RCO IQ3_S` (`119.0 tok/s` on `UD-Q2_K_XL`). All benchmarks above were run on this card. |
+| `gfx1200` | Radeon RX 9060 XT 16 GB | **Verified live** on Windows 11 (Adrenalin `>= 26.10.44`): `96–107 tok/s` decode & `1,577–1,775 tok/s` prefill on `GSQ-RCO IQ3_S`. All benchmarks above were run on this card. |
 | `gfx1201` | Radeon RX 9070 / RX 9070 XT / AI PRO R9700 | **Community-verified on RX 9070 XT** ([@LOREbeginning](https://x.com/LOREbeginning): `104.0–128.8 tok/s` decode, `2,139–2,149 tok/s` @ `38K` prefill, `12.91 GiB` VRAM @ `128K k8v4`, `40/40` easy & `17/24` hard matching upstream SmallTide on `GSQ-RCO IQ3_S`). RX 9070 / AI PRO R9700 reports are still welcome. |
 
 8 GB cards and RDNA 3 (`gfx1100`) or older GPUs are not supported.
