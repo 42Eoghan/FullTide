@@ -4,7 +4,7 @@
 
 FullTide runs Inkling-2-Mini completely inside 16 GB of VRAM on AMD RDNA 4 GPUs on Windows 11. It hits **96–119 tok/s** with lossless DFlash 2 speculative decoding, **57–66 tok/s** single-token (`T=1`), and up to **128K–144K context** with zero WDDM memory spill on an RX 9060 XT 16 GB.
 
-It is an MIT-licensed fork of [`raspy135/SmallTide`](https://github.com/raspy135/SmallTide) (Ryan Kojima), written in standalone Rust and native RDNA 4 HIP kernels. There is no `llama.cpp`, `ggml`, `rocBLAS`, or Python in the inference path.
+It is an MIT-licensed fork of [`raspy135/SmallTide`](https://github.com/raspy135/SmallTide), written in standalone Rust and native RDNA 4 HIP kernels. There is no `llama.cpp`, `ggml`, `rocBLAS`, or Python in the inference path.
 
 ---
 
@@ -173,4 +173,4 @@ FullTide ships an embedded Web UI (`http://127.0.0.1:8890`) with Standby/hot-rel
 
 ## License
 
-MIT License (`Copyright (c) 2026 Ryan Kojima`, `Copyright (c) 2026 42Eoghan (FullTide fork)`). See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md), and [LIMITATIONS.md](LIMITATIONS.md).
+MIT License (`Copyright (c) 2026 raspy135`, `Copyright (c) 2026 42Eoghan (FullTide fork)`). See [LICENSE](LICENSE), [CREDITS.md](CREDITS.md), and [LIMITATIONS.md](LIMITATIONS.md).

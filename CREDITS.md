@@ -4,8 +4,8 @@ FullTide is an MIT-licensed fork of **SmallTide** built for 100%-VRAM GGUF MoE i
 
 ## Upstream Engine & Architecture
 
-- **[raspy135/SmallTide](https://github.com/raspy135/SmallTide)** (MIT License, Ryan Kojima) — The upstream native Rust + HIP RDNA 4 inference engine for Inkling-2-Mini that FullTide forks, including the core HIP runtime/FFI loader, paged KV pool, DSpark & DFlash 2 speculative decoding pipeline, live `/expert-map` visualizer, and OpenAI-compatible HTTP/SSE server.
-- **[TideLM](https://github.com/raspy135/tideLM)** (MIT License, Khaled Bakeer / 0xBakeer and Ryan Kojima) — Adaptive MoE residency concepts, `/expert-map` telemetry conventions, and the `bench/bench.py` benchmark harness.
+- **[raspy135/SmallTide](https://github.com/raspy135/SmallTide)** (MIT License, `@raspy135`) — The upstream native Rust + HIP RDNA 4 inference engine for Inkling-2-Mini that FullTide forks, including the core HIP runtime/FFI loader, paged KV pool, DSpark & DFlash 2 speculative decoding pipeline, live `/expert-map` visualizer, and OpenAI-compatible HTTP/SSE server.
+- **[TideLM](https://github.com/raspy135/tideLM)** (MIT License, Khaled Bakeer / 0xBakeer and `@raspy135`) — Adaptive MoE residency concepts, `/expert-map` telemetry conventions, and the `bench/bench.py` benchmark harness.
 
 ## Models, Quantizations & Speculative Drafter
 
