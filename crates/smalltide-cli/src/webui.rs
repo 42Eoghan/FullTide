@@ -108,6 +108,25 @@ fn is_gguf_file(p: &Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
+pub(crate) fn is_mmproj_file(p: &Path) -> bool {
+    p.is_file()
+        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let low = n.to_ascii_lowercase();
+            low.starts_with("mmproj") && low.ends_with(".gguf")
+        })
+}
+
+pub(crate) fn find_sibling_mmproj(gguf_path: &Path) -> Option<PathBuf> {
+    let dir = gguf_path.parent()?;
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_mmproj_file(p))
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
 fn dflash2_safetensors_bytes(dir: &Path) -> Option<u64> {
     let st = dir.join("model.safetensors");
     if !st.is_file() {
@@ -296,7 +315,11 @@ fn scan_dir_recursive(
             continue;
         }
         if let Ok(ft) = entry.file_type() {
-            if ft.is_file() && is_gguf_file(&p) && !smalltide_io::gguf_ablate::is_refusal_direction_file(&p) {
+            if ft.is_file()
+                && is_gguf_file(&p)
+                && !smalltide_io::gguf_ablate::is_refusal_direction_file(&p)
+                && !is_mmproj_file(&p)
+            {
                 let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 gguf_files.push((
                     low,
@@ -529,6 +552,7 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
     let w2_types: Vec<&str> = w2_types_set.values().copied().collect();
     let ablate_gguf = smalltide_io::gguf_ablate::find_matching_ablation_gguf(path, None)
         .map(|p| p.to_string_lossy().into_owned());
+    let mmproj_gguf = find_sibling_mmproj(path).map(|p| p.to_string_lossy().into_owned());
 
     Ok(json!({
         "ok": true,
@@ -549,6 +573,7 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
         "presets": presets,
         "recommended_preset": rec,
         "ablate_gguf": ablate_gguf,
+        "mmproj_gguf": mmproj_gguf,
     }))
 }
 
@@ -664,6 +689,31 @@ mod tests {
         assert_eq!(entries[2]["name"], "a_model.GGUF");
         assert_eq!(entries[2]["kind"], "gguf");
         assert_eq!(entries[3]["name"], "z_model.gguf");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_ignores_mmproj_gguf_and_finds_sibling() {
+        use std::collections::HashSet;
+        let base = std::env::temp_dir().join("fulltide_webui_mmproj_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let llm = base.join("Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf");
+        let mm = base.join("mmproj-Inkling-2-Mini-BF16.gguf");
+        std::fs::write(&llm, b"gguf").unwrap();
+        std::fs::write(&mm, b"gguf").unwrap();
+
+        assert!(super::is_mmproj_file(&mm));
+        assert!(!super::is_mmproj_file(&llm));
+        assert_eq!(super::find_sibling_mmproj(&llm).as_deref(), Some(mm.as_path()));
+
+        let mut seen = HashSet::new();
+        let mut ggufs = Vec::new();
+        let mut dflash = Vec::new();
+        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut dflash);
+        assert_eq!(ggufs.len(), 1);
+        assert_eq!(ggufs[0].1["name"], "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf");
 
         let _ = std::fs::remove_dir_all(&base);
     }

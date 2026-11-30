@@ -63,7 +63,7 @@ In practice on an RX 9060 XT:
 | Arch | GPUs | Status |
 | --- | --- | --- |
 | `gfx1200` | Radeon RX 9060 XT 16 GB | **Verified live** on Windows 11 (Adrenalin `>= 26.10.44`). All benchmarks above were run on this card. |
-| `gfx1201` | Radeon RX 9070 / RX 9070 XT / AI PRO R9700 | **Compiled & ELF-verified (`Wave32`, `0` spill), untested on hardware.** RX 9070 / 9070 XT owners and upstream SmallTide testers are very welcome to run `.\fulltide.cmd probe` and share results. |
+| `gfx1201` | Radeon RX 9070 / RX 9070 XT / AI PRO R9700 | **Community-verified on RX 9070 XT** ([@LOREbeginning](https://x.com/LOREbeginning): `104.0–128.8 tok/s` decode, `~2,140 tok/s` prefill, `12.91 GiB` VRAM @ `128K k8v4`, `40/40` easy & `17/24` hard matching upstream SmallTide on `GSQ-RCO IQ3_S`). RX 9070 / AI PRO R9700 reports are still welcome. |
 
 8 GB cards and RDNA 3 (`gfx1100`) or older GPUs are not supported.
 

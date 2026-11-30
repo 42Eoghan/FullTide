@@ -59,6 +59,10 @@ pub struct ModelInfo {
     pub ablate_scale: Option<f32>,
     pub ablate_n_steered: Option<usize>,
     pub ablate_path: Option<String>,
+    /// Image input available (a vision tower is loaded: safetensors, or the GGUF's mmproj).
+    pub vision: bool,
+    /// The mmproj GGUF the vision tower is read from (GGUF checkpoints).
+    pub mmproj_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +765,29 @@ fn render_chat_request(body: &OJson, shared: &SharedServerState) -> Result<(Stri
 /// The image token a placeholder is (`chat_format::IMAGE_PLACEHOLDER`).
 const TOK_IMAGE: u32 = 200054;
 
+/// The vision projector for a GGUF checkpoint: `SMALLTIDE_MMPROJ` if set, else the first
+/// `mmproj-*.gguf` (name order) in the GGUF's directory.
+fn find_mmproj(s: &crate::settings::Settings) -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("SMALLTIDE_MMPROJ") {
+        let p = std::path::PathBuf::from(p.trim());
+        return p.is_file().then_some(p);
+    }
+    let dir = s.gguf_path.as_ref()?.parent()?;
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    let n = n.to_ascii_lowercase();
+                    n.starts_with("mmproj") && n.ends_with(".gguf")
+                })
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
 /// Whether image input is on (`SMALLTIDE_VISION=0` turns it off).
 fn vision_enabled() -> bool {
     std::env::var("SMALLTIDE_VISION").map(|v| v.trim() != "0").unwrap_or(true)
@@ -1454,12 +1481,25 @@ fn init_loaded_worker_state(
         env_usize("SMALLTIDE_PREFIX_SNAPSHOTS", 12),
         env_usize("SMALLTIDE_PREFIX_TOKENS", 65_536),
     );
-    let vision: Option<smalltide_model_inkling2::vision::VisionTower> = (!is_gguf && vision_enabled())
+    let mmproj_used: Option<std::path::PathBuf> = if is_gguf { find_mmproj(s) } else { None };
+    let vision: Option<smalltide_model_inkling2::vision::VisionTower> = vision_enabled()
         .then(|| {
-            smalltide_model_inkling2::vision::VisionTower::open(
-                &s.model_dir.join("model-00001-of-00001.safetensors"),
-                engine.cfg.hidden_size,
-            )
+            if is_gguf {
+                // GGUF: the llama.cpp vision projector bundled with the checkpoint
+                // (`SMALLTIDE_MMPROJ`, else `mmproj-*.gguf` next to the GGUF)
+                let Some(p) = mmproj_used.as_ref() else {
+                    return Err(smalltide_core::SmallTideError::InvalidModel(
+                        "no mmproj-*.gguf next to the GGUF (set SMALLTIDE_MMPROJ)".into(),
+                    ));
+                };
+                println!("[vision] mmproj: {}", p.display());
+                smalltide_model_inkling2::vision::VisionTower::open_mmproj(p, engine.cfg.hidden_size)
+            } else {
+                smalltide_model_inkling2::vision::VisionTower::open(
+                    &s.model_dir.join("model-00001-of-00001.safetensors"),
+                    engine.cfg.hidden_size,
+                )
+            }
         })
         .and_then(|r| match r {
             Ok(t) => {
@@ -1527,6 +1567,8 @@ fn init_loaded_worker_state(
         ablate_scale: ab_ref.map(|a| a.scale),
         ablate_n_steered: ab_ref.map(|a| a.n_steered),
         ablate_path: ab_ref.map(|a| a.path.to_string_lossy().into_owned()),
+        vision: vision.is_some(),
+        mmproj_path: vision.as_ref().and(mmproj_used.as_ref()).map(|p| p.to_string_lossy().into_owned()),
     };
 
     let boxed = Box::new(LoadedWorkerState {

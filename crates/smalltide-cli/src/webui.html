@@ -108,6 +108,18 @@ details.thinking summary { cursor: pointer; font-size: 12.5px; font-style: itali
 .composer { display: flex; gap: 10px; align-items: flex-end; }
 .composer textarea { flex: 1; min-height: 54px; max-height: 180px; resize: vertical; background: var(--field-lo); border: 1px solid var(--rule-2); border-radius: 8px; padding: 10px 12px; line-height: 1.45; }
 .composer-btns { display: flex; flex-direction: column; gap: 6px; }
+.composer-wrap { display: flex; flex-direction: column; gap: 8px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+label.btn.attach { cursor: pointer; text-align: center; }
+label.btn.attach[aria-disabled="true"] { opacity: .45; cursor: not-allowed; }
+#chat-image:focus-visible + label.btn.attach { outline: 2px solid var(--read); outline-offset: 2px; }
+.attach-strip { display: flex; flex-wrap: wrap; gap: 8px; }
+.attach-strip[hidden] { display: none; }
+.attach-item { position: relative; width: 76px; height: 76px; border: 1px solid var(--rule-2); border-radius: 6px; overflow: hidden; background: var(--field-lo); }
+.attach-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.attach-item button { position: absolute; top: 2px; right: 2px; width: 22px; height: 22px; line-height: 18px; padding: 0; border-radius: 999px; border: 1px solid var(--rule-2); background: rgba(0,0,0,.65); cursor: pointer; }
+.msg-images { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.msg-images img { max-width: 220px; max-height: 180px; border-radius: 6px; border: 1px solid var(--rule-2); display: block; }
 
 /* Models & Config */
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -241,13 +253,18 @@ table.tbl th { color: var(--muted); font-weight: 500; }
         </div>
       </div>
 
-      <form id="chat-form" class="composer">
-        <textarea id="chat-input" placeholder="Message Inkling-2-Mini… (Enter to send, Shift+Enter for newline)" rows="2"></textarea>
-        <div class="composer-btns">
-          <button type="submit" class="btn primary" id="chat-send">Send</button>
-          <button type="button" class="btn danger" id="chat-stop" disabled>Stop</button>
-        </div>
-      </form>
+      <div class="composer-wrap">
+        <div id="attach-strip" class="attach-strip" hidden aria-label="Attached images"></div>
+        <form id="chat-form" class="composer">
+          <textarea id="chat-input" placeholder="Message Inkling-2-Mini… (Enter to send, Shift+Enter for newline, paste or attach images)" rows="2" aria-label="Message"></textarea>
+          <div class="composer-btns">
+            <button type="submit" class="btn primary" id="chat-send">Send</button>
+            <input type="file" id="chat-image" class="visually-hidden" accept="image/png,image/jpeg" multiple>
+            <label for="chat-image" class="btn attach" id="chat-image-label" title="Attach PNG or JPEG images">Image…</label>
+            <button type="button" class="btn danger" id="chat-stop" disabled>Stop</button>
+          </div>
+        </form>
+      </div>
     </section>
 
     <!-- TAB 2: MODELS & CONFIG -->
@@ -422,7 +439,94 @@ const ui = {
   currentFsParent: null,
   mapLoaded: false,
   syncedEffort: false,
+  pendingImages: [],
+  visionAvailable: false,
 };
+
+// --- Image attachments (PNG / JPEG, sent as data: URLs in image_url parts) ---
+const IMAGE_TYPES = ["image/png", "image/jpeg"];
+const IMAGE_MAX_BYTES = 20 * 1024 * 1024;
+
+function setVisionAvailable(on, why) {
+  ui.visionAvailable = on;
+  const input = $("chat-image");
+  const label = $("chat-image-label");
+  input.disabled = !on || ui.busyChat;
+  label.setAttribute("aria-disabled", String(input.disabled));
+  label.title = on ? "Attach PNG or JPEG images" : (why || "Image input is not available for the loaded model");
+  if (!on && ui.pendingImages.length) {
+    ui.pendingImages = [];
+    renderAttachStrip();
+  }
+}
+
+function renderAttachStrip() {
+  const strip = $("attach-strip");
+  strip.textContent = "";
+  ui.pendingImages.forEach((im, i) => {
+    const item = el("div", "attach-item");
+    const img = document.createElement("img");
+    img.src = im.url;
+    img.alt = im.name;
+    const rm = el("button", "", "×");
+    rm.type = "button";
+    rm.setAttribute("aria-label", `Remove ${im.name}`);
+    rm.addEventListener("click", () => {
+      ui.pendingImages.splice(i, 1);
+      renderAttachStrip();
+    });
+    item.append(img, rm);
+    strip.appendChild(item);
+  });
+  strip.hidden = ui.pendingImages.length === 0;
+}
+
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result));
+    fr.onerror = () => reject(fr.error || new Error("read failed"));
+    fr.readAsDataURL(file);
+  });
+}
+
+async function addImageFiles(files) {
+  if (!ui.visionAvailable) {
+    showChatError("Image input is not available for the loaded model (no vision tower / mmproj).");
+    return;
+  }
+  for (const f of files) {
+    if (!IMAGE_TYPES.includes(f.type)) {
+      showChatError(`${f.name || "image"}: only PNG and JPEG are supported`);
+      continue;
+    }
+    if (f.size > IMAGE_MAX_BYTES) {
+      showChatError(`${f.name || "image"}: larger than 20 MB`);
+      continue;
+    }
+    try {
+      ui.pendingImages.push({ name: f.name || "pasted image", url: await readAsDataUrl(f) });
+    } catch (err) {
+      showChatError(String(err));
+    }
+  }
+  renderAttachStrip();
+}
+
+$("chat-image").addEventListener("change", async ev => {
+  const files = Array.from(ev.target.files || []);
+  ev.target.value = "";
+  await addImageFiles(files);
+});
+$("chat-image-label").addEventListener("click", ev => {
+  if ($("chat-image").disabled) ev.preventDefault();
+});
+$("chat-input").addEventListener("paste", ev => {
+  const items = Array.from((ev.clipboardData && ev.clipboardData.files) || []).filter(f => IMAGE_TYPES.includes(f.type));
+  if (!items.length) return;
+  ev.preventDefault();
+  addImageFiles(items);
+});
 
 function fmtBytes(b) {
   if (!b) return "0 B";
@@ -488,7 +592,8 @@ async function refreshStatus() {
       const m = d.ready;
       const fn = (m.gguf_path || m.source || "model").split(/[\\/]/).pop();
       const ctxK = Math.round((m.max_ctx || 0) / 1024);
-      $("state-text").textContent = `Ready · ${fn} · ${ctxK}K ${m.kv_fmt}${m.spec ? " · DFlash2" : ""}${m.ablate_enabled ? " · Ablate ON" : ""}`;
+      $("state-text").textContent = `Ready · ${fn} · ${ctxK}K ${m.kv_fmt}${m.spec ? " · DFlash2" : ""}${m.vision ? " · Vision" : ""}${m.ablate_enabled ? " · Ablate ON" : ""}`;
+      setVisionAvailable(Boolean(m.vision), "The loaded model has no vision tower (for a GGUF, put mmproj-*.gguf next to it or set SMALLTIDE_MMPROJ)");
       $("chat-standby-banner").hidden = true;
       if (m.gguf_path && !$("cfg-gguf").value) $("cfg-gguf").value = m.gguf_path;
       if (m.dflash2_dir && !$("cfg-dflash").value) $("cfg-dflash").value = m.dflash2_dir;
@@ -512,16 +617,19 @@ async function refreshStatus() {
       $("chat-standby-banner").hidden = false;
       $("chat-standby-msg").textContent = `Loading ${fn} into VRAM… chat unlocks automatically when ready.`;
       $("ablate-wrap").hidden = true;
+      setVisionAvailable(false, "Load a model first");
     } else if (ui.state === "error") {
       $("state-text").textContent = "Error";
       $("chat-standby-banner").hidden = false;
       $("chat-standby-msg").textContent = "Model load error: " + (d.error || "unknown error");
       $("ablate-wrap").hidden = true;
+      setVisionAvailable(false, "Load a model first");
     } else {
       $("state-text").textContent = "Standby (no model)";
       $("chat-standby-banner").hidden = false;
       $("chat-standby-msg").textContent = "Server is in standby mode. Pick and load a GGUF model in Models & Config.";
       $("ablate-wrap").hidden = true;
+      setVisionAvailable(false, "Load a model first");
     }
 
     updateSnippets(d.server);
@@ -582,12 +690,23 @@ function renderSafeBody(container, text) {
   }
 }
 
-function appendMessage(role, text) {
+function appendMessage(role, text, images) {
   $("chat-empty").hidden = true;
   const card = el("div", "msg " + role);
   const head = el("div", "msg-role");
   head.append(el("span", "", role === "user" ? "you" : "inkling-2-mini"), el("span", "mono", ""));
   card.appendChild(head);
+  if (images && images.length) {
+    const wrap = el("div", "msg-images");
+    for (const im of images) {
+      const img = document.createElement("img");
+      img.src = im.url;
+      img.alt = im.name || "attached image";
+      img.decoding = "async";
+      wrap.appendChild(img);
+    }
+    card.appendChild(wrap);
+  }
 
   let thinkingDetails = null;
   let thinkingBody = null;
@@ -621,6 +740,8 @@ $("dismiss-chat-err").addEventListener("click", () => { $("chat-err-banner").hid
 $("chat-clear").addEventListener("click", () => {
   if (ui.busyChat) return;
   ui.history = [];
+  ui.pendingImages = [];
+  renderAttachStrip();
   const log = $("chat-log");
   log.textContent = "";
   const emp = el("div", "msg-empty", "New conversation ready.");
@@ -682,12 +803,22 @@ $("chat-form").addEventListener("submit", async ev => {
   ev.preventDefault();
   if (ui.busyChat) return;
   const prompt = $("chat-input").value.trim();
-  if (!prompt) return;
+  const images = ui.pendingImages.slice();
+  if (!prompt && !images.length) return;
   $("chat-err-banner").hidden = true;
   $("chat-input").value = "";
+  ui.pendingImages = [];
+  renderAttachStrip();
 
-  ui.history.push({ role: "user", content: prompt });
-  appendMessage("user", prompt);
+  // OpenAI content parts: the images first, then the text
+  const content = images.length
+    ? [
+        ...images.map(im => ({ type: "image_url", image_url: { url: im.url } })),
+        ...(prompt ? [{ type: "text", text: prompt }] : []),
+      ]
+    : prompt;
+  ui.history.push({ role: "user", content });
+  appendMessage("user", prompt, images);
   const view = appendMessage("assistant", "");
 
   ui.busyChat = true;
@@ -695,6 +826,7 @@ $("chat-form").addEventListener("submit", async ev => {
   $("chat-send").disabled = true;
   $("chat-stop").disabled = false;
   $("chat-ablate").disabled = true;
+  setVisionAvailable(ui.visionAvailable);
 
   let accText = "";
   let accThink = "";
@@ -726,8 +858,14 @@ $("chat-form").addEventListener("submit", async ev => {
         if (j && j.error && j.error.message) msg = j.error.message;
       } catch (_) {}
       showChatError(msg);
+      const lastUser = view.card.previousElementSibling;
       view.card.remove();
+      if (lastUser && lastUser.classList.contains("user")) lastUser.remove();
       ui.history.pop();
+      // give the message back so it can be fixed and re-sent
+      $("chat-input").value = prompt;
+      ui.pendingImages = images;
+      renderAttachStrip();
       return;
     }
 
@@ -814,6 +952,7 @@ $("chat-form").addEventListener("submit", async ev => {
     $("chat-send").disabled = false;
     $("chat-stop").disabled = true;
     $("chat-ablate").disabled = false;
+    setVisionAvailable(ui.visionAvailable);
   }
 });
 
@@ -908,7 +1047,7 @@ async function inspectModel() {
 
     const meta = el("div", "guide-note");
     meta.style.margin = "8px 0";
-    meta.textContent = `Arch: ${d.arch} · Tensors: ${d.tensor_count} · lm_head: ${d.lm_head_type} · MoE w13: [${(d.w13_types || []).join(", ")}] · w2: [${(d.w2_types || []).join(", ")}] · Experts: ${fmtBytes(d.experts_bytes)} · Dense est: ${fmtBytes(d.dense_vram_est_bytes)}${d.ablate_gguf ? " · Refusal bank: matched" : ""}`;
+    meta.textContent = `Arch: ${d.arch} · Tensors: ${d.tensor_count} · lm_head: ${d.lm_head_type} · MoE w13: [${(d.w13_types || []).join(", ")}] · w2: [${(d.w2_types || []).join(", ")}] · Experts: ${fmtBytes(d.experts_bytes)} · Dense est: ${fmtBytes(d.dense_vram_est_bytes)}${d.ablate_gguf ? " · Refusal bank: matched" : ""}${d.mmproj_gguf ? " · Vision: mmproj found" : ""}`;
     box.appendChild(meta);
 
     if (d.recommended_preset) {

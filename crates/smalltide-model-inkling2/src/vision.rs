@@ -71,13 +71,103 @@ fn taps(i: usize, size: usize) -> ([usize; 2], [f32; 2]) {
     ([tap(0), tap(1)], [w(0.0), w(1.0)])
 }
 
-/// Where the tower's tensors are in the checkpoint file.
+/// How a tensor is stored in the file. The tower always reads BF16 in the safetensors layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// BF16, the layout the tower reads (safetensors, and the GGUF matrices)
+    Bf16,
+    /// F32 (the mmproj GGUF's vectors and tables: BF16 widened, so narrowing is exact)
+    F32,
+    /// F32 conv2d patch embedding `[out][channel][y][x]` (the mmproj GGUF): back to the linear
+    /// `[out][(y * 20 + x) * 3 + channel]` layout of the checkpoint
+    F32PatchConv,
+}
+
+/// A tensor's place: file offset, bytes the tower reads (BF16), storage.
+#[derive(Debug, Clone, Copy)]
+struct At {
+    off: u64,
+    len: usize,
+    stored: Stored,
+}
+
+/// Where the tower's tensors are in the checkpoint file (safetensors) or in a llama.cpp
+/// `mmproj` GGUF (projector type `inkling2v`).
 pub struct VisionTower {
     path: PathBuf,
-    /// name (without `model.visual.`) -> (file offset, bytes)
-    at: BTreeMap<String, (u64, usize)>,
+    /// name (safetensors name without `model.visual.`) -> place
+    at: BTreeMap<String, At>,
     /// width of a feature row (the language model's hidden size)
     pub out: usize,
+}
+
+/// The safetensors name (without `model.visual.`) of a llama.cpp `inkling2v` mmproj tensor.
+fn mmproj_to_safetensors(name: &str) -> Option<String> {
+    let fixed = match name {
+        "v.class_embd" => Some("backbone.embeddings.class_embedding"),
+        "v.class_position_embd.weight" => Some("backbone.embeddings.cls_position_embedding"),
+        "v.patch_embd.weight" => Some("backbone.embeddings.patch_embedding.weight"),
+        "v.position_embd.weight" => Some("backbone.embeddings.position_embedding"),
+        "v.pre_ln.weight" => Some("backbone.ln_pre.weight"),
+        "v.pre_ln.bias" => Some("backbone.ln_pre.bias"),
+        "mm.1.weight" => Some("proj_in.weight"),
+        "mm.2.weight" => Some("proj_out.weight"),
+        _ => None,
+    };
+    if let Some(f) = fixed {
+        return Some(f.to_string());
+    }
+    let rest = name.strip_prefix("v.blk.")?;
+    let (i, t) = rest.split_once('.')?;
+    let i: usize = i.parse().ok()?;
+    let mapped = match t {
+        "attn_q.weight" => "self_attn.q_proj.weight",
+        "attn_k.weight" => "self_attn.k_proj.weight",
+        "attn_v.weight" => "self_attn.v_proj.weight",
+        "attn_q.bias" => "self_attn.q_proj.bias",
+        "attn_k.bias" => "self_attn.k_proj.bias",
+        "attn_v.bias" => "self_attn.v_proj.bias",
+        "attn_out.weight" => "self_attn.out_proj.weight",
+        "attn_out.bias" => "self_attn.out_proj.bias",
+        "ln1.weight" => "ln_1.weight",
+        "ln1.bias" => "ln_1.bias",
+        "ls1.weight" => "ls_1.gamma",
+        "ln2.weight" => "ln_2.weight",
+        "ln2.bias" => "ln_2.bias",
+        "ls2.weight" => "ls_2.gamma",
+        "ffn_up.weight" => "mlp.c_fc.weight",
+        "ffn_up.bias" => "mlp.c_fc.bias",
+        "ffn_down.weight" => "mlp.c_proj.weight",
+        "ffn_down.bias" => "mlp.c_proj.bias",
+        _ => return None,
+    };
+    Some(format!("backbone.layers.{i}.{mapped}"))
+}
+
+/// F32 -> BF16 for a run of little-endian f32 bytes (exact for widened BF16 values).
+fn f32_bytes_to_bf16(src: &[u8], dst: &mut [u8]) {
+    for (o, c) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        o.copy_from_slice(&to_bf(v).to_le_bytes());
+    }
+}
+
+/// The conv2d patch embedding `[D][3][20][20]` (bf16) back to the linear `[D][20 * 20 * 3]`
+/// layout, patch values in (y, x, channel) order.
+fn unconv_patch(conv: &[u16]) -> Vec<u16> {
+    const PS: usize = 20;
+    let mut out = vec![0u16; conv.len()];
+    let per = 3 * PS * PS;
+    for (src, dst) in conv.chunks_exact(per).zip(out.chunks_exact_mut(per)) {
+        for c in 0..3 {
+            for y in 0..PS {
+                for x in 0..PS {
+                    dst[(y * PS + x) * 3 + c] = src[(c * PS + y) * PS + x];
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A layer's pieces in the device weight buffer, byte offsets (each a multiple of 256).
@@ -140,11 +230,74 @@ impl VisionTower {
                 if e.dtype != "BF16" {
                     return Err(err(format!("{name}: {} (BF16 expected)", e.dtype)));
                 }
-                at.insert(n.to_string(), (base + e.data_offsets[0] as u64, e.data_offsets[1] - e.data_offsets[0]));
+                at.insert(
+                    n.to_string(),
+                    At { off: base + e.data_offsets[0] as u64, len: e.data_offsets[1] - e.data_offsets[0], stored: Stored::Bf16 },
+                );
             }
         }
         let t = VisionTower { path: safetensors.to_path_buf(), at, out: text_hidden };
-        // every tensor the tower reads, with the size this file is written for
+        t.check()?;
+        Ok(t)
+    }
+
+    /// The tower of a llama.cpp `mmproj` GGUF of Inkling 2 (`clip.vision.projector_type` =
+    /// `inkling2v`, e.g. `mmproj-Inkling-2-Mini-BF16.gguf`): BF16 matrices, F32 vectors and
+    /// tables, the patch embedding laid out as a conv2d. Only the header is read here.
+    pub fn open_mmproj(gguf: &Path, text_hidden: usize) -> Result<Self> {
+        let g = smalltide_io::gguf::Gguf::open(gguf).map_err(|e| err(format!("{}: {e}", gguf.display())))?;
+        let meta_u = |k: &str| g.meta_u64(k);
+        match g.meta_str("clip.vision.projector_type") {
+            Some("inkling2v") => {}
+            other => return Err(err(format!("{}: projector type {other:?} (inkling2v expected)", gguf.display()))),
+        }
+        let want_meta = [
+            ("clip.vision.embedding_length", D),
+            ("clip.vision.feed_forward_length", INTER),
+            ("clip.vision.block_count", DEPTH),
+            ("clip.vision.attention.head_count", HEADS),
+            ("clip.vision.patch_size", 20),
+            ("clip.vision.spatial_merge_size", 2),
+            ("clip.vision.projection_dim", text_hidden),
+        ];
+        for (k, v) in want_meta {
+            if let Some(got) = meta_u(k) {
+                if got as usize != v {
+                    return Err(err(format!("{}: {k} = {got} ({v} expected)", gguf.display())));
+                }
+            }
+        }
+        let mut at = BTreeMap::new();
+        for ti in &g.tensors {
+            let Some(n) = mmproj_to_safetensors(&ti.name) else { continue };
+            let ne = ti.ne as usize;
+            let stored = match (ti.ggml_type, n.as_str()) {
+                (0, "backbone.embeddings.patch_embedding.weight") => {
+                    if ti.dims != [20, 20, 3, D as u64] {
+                        return Err(err(format!("{}: dims {:?} ([20, 20, 3, {D}] expected)", ti.name, ti.dims)));
+                    }
+                    Stored::F32PatchConv
+                }
+                (0, _) => Stored::F32,
+                (30, _) => Stored::Bf16,
+                (ty, _) => {
+                    return Err(err(format!(
+                        "{}: {} (BF16 or F32 expected)",
+                        ti.name,
+                        smalltide_io::gguf::ggml_type_name(ty)
+                    )))
+                }
+            };
+            at.insert(n, At { off: g.data_start + ti.offset, len: 2 * ne, stored });
+        }
+        let t = VisionTower { path: gguf.to_path_buf(), at, out: text_hidden };
+        t.check()?;
+        Ok(t)
+    }
+
+    /// Every tensor the tower reads is there, with the size it is written for.
+    fn check(&self) -> Result<()> {
+        let text_hidden = self.out;
         let mut want: Vec<(String, usize)> = vec![
             ("backbone.embeddings.patch_embedding.weight".into(), 2 * D * PATCH_K),
             ("backbone.embeddings.position_embedding".into(), 2 * SIDE * SIDE * D),
@@ -159,25 +312,39 @@ impl VisionTower {
             want.extend(layer_pieces(i));
         }
         for (n, b) in &want {
-            match t.at.get(n) {
-                Some(&(_, len)) if len == *b => {}
-                Some(&(_, len)) => return Err(err(format!("{P}{n}: {len} bytes ({b} expected)"))),
+            match self.at.get(n) {
+                Some(a) if a.len == *b => {}
+                Some(a) => return Err(err(format!("{P}{n}: {} bytes ({b} expected)", a.len))),
                 None => return Err(err(format!("{P}{n}: not in the checkpoint"))),
             }
         }
-        if t.at.contains_key(&format!("backbone.layers.{DEPTH}.ln_1.weight")) {
+        if self.at.contains_key(&format!("backbone.layers.{DEPTH}.ln_1.weight")) {
             return Err(err(format!("the vision tower has more than {DEPTH} layers")));
         }
-        Ok(t)
+        Ok(())
     }
 
+    /// The tensor `name` as BF16 bytes in the checkpoint's layout into `dst`.
     fn read_into(&self, f: &mut File, name: &str, dst: &mut [u8]) -> Result<()> {
-        let &(off, len) = self.at.get(name).ok_or_else(|| err(format!("{P}{name}: not in the checkpoint")))?;
+        let &At { off, len, stored } = self.at.get(name).ok_or_else(|| err(format!("{P}{name}: not in the checkpoint")))?;
         if len != dst.len() {
             return Err(err(format!("{P}{name}: {len} bytes ({} expected)", dst.len())));
         }
         f.seek(SeekFrom::Start(off))?;
-        f.read_exact(dst)?;
+        match stored {
+            Stored::Bf16 => f.read_exact(dst)?,
+            Stored::F32 | Stored::F32PatchConv => {
+                let mut wide = vec![0u8; 2 * len];
+                f.read_exact(&mut wide)?;
+                f32_bytes_to_bf16(&wide, dst);
+                if stored == Stored::F32PatchConv {
+                    let conv: Vec<u16> = dst.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    for (o, v) in dst.chunks_exact_mut(2).zip(unconv_patch(&conv)) {
+                        o.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -464,5 +631,78 @@ mod tests {
         assert_eq!(bd.names[2].1, 4 * D * D);
         assert_eq!(bd.names[4].1 - bd.names[3].1, 2 * D);
         assert!(bd.bytes < 26 << 20);
+    }
+
+    #[test]
+    fn mmproj_names_cover_every_layer_piece() {
+        let blk = [
+            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_q.bias", "attn_k.bias", "attn_v.bias",
+            "attn_out.weight", "attn_out.bias", "ln1.weight", "ln1.bias", "ls1.weight", "ln2.weight",
+            "ln2.bias", "ls2.weight", "ffn_up.weight", "ffn_up.bias", "ffn_down.weight", "ffn_down.bias",
+        ];
+        let mapped: Vec<String> = blk.iter().map(|t| mmproj_to_safetensors(&format!("v.blk.7.{t}")).unwrap()).collect();
+        let want: Vec<String> = layer_pieces(7).into_iter().map(|(n, _)| n).collect();
+        let mut a = mapped.clone();
+        let mut b = want.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+        assert_eq!(mmproj_to_safetensors("mm.1.weight").as_deref(), Some("proj_in.weight"));
+        assert_eq!(mmproj_to_safetensors("v.blk.7.unknown"), None);
+    }
+
+    #[test]
+    fn unconv_patch_restores_hwc_order() {
+        // conv [1][3][20][20] with value = c * 1000 + y * 20 + x
+        let mut conv = vec![0u16; 1200];
+        for c in 0..3 {
+            for y in 0..20 {
+                for x in 0..20 {
+                    conv[(c * 20 + y) * 20 + x] = (c * 1000 + y * 20 + x) as u16;
+                }
+            }
+        }
+        let lin = unconv_patch(&conv);
+        for y in 0..20 {
+            for x in 0..20 {
+                for c in 0..3 {
+                    assert_eq!(lin[(y * 20 + x) * 3 + c], (c * 1000 + y * 20 + x) as u16);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f32_narrowing_is_exact_for_widened_bf16() {
+        let vals = [1.0f32, -2.5, 3.140625, f32::from_bits(0x3f81_0000)];
+        let src: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut dst = vec![0u8; 2 * vals.len()];
+        f32_bytes_to_bf16(&src, &mut dst);
+        for (i, v) in vals.iter().enumerate() {
+            assert_eq!(bf(u16::from_le_bytes([dst[2 * i], dst[2 * i + 1]])), *v);
+        }
+    }
+
+    /// The bundled `mmproj-Inkling-2-Mini-BF16.gguf` opens and maps every tensor
+    /// (`SMALLTIDE_TEST_MMPROJ=path`; skipped when unset).
+    #[test]
+    fn opens_the_inkling2v_mmproj() {
+        let Ok(p) = std::env::var("SMALLTIDE_TEST_MMPROJ") else { return };
+        let t = VisionTower::open_mmproj(Path::new(&p), 2304).expect("open mmproj");
+        assert_eq!(t.at["backbone.embeddings.patch_embedding.weight"].stored, Stored::F32PatchConv);
+        assert_eq!(t.at["backbone.layers.0.self_attn.q_proj.weight"].stored, Stored::Bf16);
+        assert_eq!(t.at["backbone.layers.22.ls_2.gamma"].stored, Stored::F32);
+        // every F32 value is a widened BF16 (lossless narrowing)
+        let mut f = File::open(&p).unwrap();
+        for (n, a) in &t.at {
+            if a.stored == Stored::Bf16 {
+                continue;
+            }
+            let mut wide = vec![0u8; 2 * a.len];
+            f.seek(SeekFrom::Start(a.off)).unwrap();
+            f.read_exact(&mut wide).unwrap();
+            let lossy = wide.chunks_exact(4).filter(|c| c[0] != 0 || c[1] != 0).count();
+            assert_eq!(lossy, 0, "{n}: {lossy} F32 values are not BF16");
+        }
     }
 }
