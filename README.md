@@ -142,6 +142,16 @@ FullTide supports **non-destructive runtime refusal ablation** — leaving your 
 
 ---
 
+## Multimodal Vision (Optional)
+
+FullTide supports Inkling-2-Mini's native vision tower for GGUF checkpoints via a standard `mmproj` projector:
+
+- **Auto-discovery:** place `mmproj-*.gguf` (e.g. `mmproj-F16.gguf` from [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)) next to your model GGUF, or point to it explicitly with `SMALLTIDE_MMPROJ`.
+- **Web UI & OpenAI API:** upload or paste images directly in the built-in Chat UI, or send standard OpenAI `image_url` content parts to `/v1/chat/completions`.
+- **Controls:** enabled automatically when a projector is found (`SMALLTIDE_VISION=0` disables it); cap per-image tokens with `SMALLTIDE_VISION_MAX_TOKENS` (default `1536`).
+
+---
+
 ## Building from source
 
 Prerequisites on Windows 11:
