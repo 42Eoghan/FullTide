@@ -153,6 +153,21 @@ table.tbl th { color: var(--muted); font-weight: 500; }
 
 .actions-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
 #cfg-status { font-size: 13px; color: var(--ink-2); }
+#hdr-profile-select { background: var(--panel); border: 1px solid var(--rule-2); border-radius: 999px; padding: 3px 11px; font-size: 12.5px; color: var(--ink); cursor: pointer; }
+.mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 8px 0 12px; }
+.mode-card { background: var(--field-lo); border: 1px solid var(--rule-2); border-radius: 7px; padding: 9px 11px; cursor: pointer; text-align: left; display: flex; flex-direction: column; gap: 3px; transition: border-color .15s, background .15s; }
+.mode-card:hover { border-color: var(--ink-2); background: var(--field-hi); }
+.mode-card.active { border-color: var(--load); background: rgba(95,208,143,.10); }
+.mode-card .mc-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-weight: 600; font-size: 13.5px; }
+.mode-card .mc-sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+.hw-planner { background: var(--field-lo); border: 1px solid var(--rule); border-radius: 7px; padding: 10px 12px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px; }
+.bar-row { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; font-family: var(--mono); }
+.bar-head { display: flex; justify-content: space-between; gap: 8px; color: var(--ink-2); }
+.bar-track { height: 9px; border-radius: 999px; background: var(--page); border: 1px solid var(--rule); overflow: hidden; }
+.bar-fill { height: 100%; width: 0%; transition: width .2s ease; background: var(--load); }
+.bar-fill.warn { background: var(--warn); }
+.bar-fill.bad { background: var(--miss); }
+.planner-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; font-family: var(--mono); }
 
 /* Expert Map iframe */
 .map-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
@@ -193,6 +208,12 @@ table.tbl th { color: var(--muted); font-weight: 500; }
       <span class="sub">Inkling-2-Mini · Native HIP RDNA 4 (based on SmallTide MIT)</span>
     </div>
     <div class="pills">
+      <select id="hdr-profile-select" title="Active Day/Night operating profile" aria-label="Active profile">
+        <option value="daily">Profile: Daily Fast</option>
+        <option value="night">Profile: Night / Long Ctx</option>
+        <option value="fast">Profile: Max Speed</option>
+        <option value="native">Profile: Native 21GB</option>
+      </select>
       <span id="hw-pill" class="pill"><span class="dot"></span><span id="hw-text">Probing GPU…</span></span>
       <span id="state-pill" class="pill standby" role="status" aria-live="polite"><span class="dot"></span><span id="state-text">Connecting…</span></span>
     </div>
@@ -297,17 +318,26 @@ table.tbl th { color: var(--muted); font-weight: 500; }
 
       <div class="grid-2">
         <div class="card">
-          <h2><span>Model Paths &amp; Presets</span></h2>
+          <h2><span>Model Paths &amp; Day/Night Profiles</span></h2>
           <div class="field-row">
-            <label for="cfg-gguf">GGUF Model Path</label>
-            <input id="cfg-gguf" type="text" placeholder="Path to Inkling-2-Mini .gguf">
-            <button type="button" class="btn sm" id="btn-browse-gguf">Browse…</button>
+            <label for="cfg-gguf">Model (.gguf / .fitq / dir)</label>
+            <input id="cfg-gguf" type="text" placeholder="Path to .gguf, .fitq, or native 21 GB folder">
+            <button type="button" class="btn sm" id="btn-browse-gguf">File…</button>
+            <button type="button" class="btn sm" id="btn-browse-native">Folder…</button>
             <button type="button" class="btn sm" id="btn-inspect">Inspect</button>
           </div>
           <div class="field-row">
             <label for="cfg-dflash">DFlash 2 Folder</label>
             <input id="cfg-dflash" type="text" placeholder="Optional path to Inkling-2-Mini-DFlash2">
             <button type="button" class="btn sm" id="btn-browse-dflash">Browse…</button>
+          </div>
+
+          <h3>Operating Modes (Day / Night / Native)</h3>
+          <div class="mode-grid" id="mode-cards"></div>
+          <div class="actions-bar" style="margin-top:0; margin-bottom:10px;">
+            <button type="button" class="btn sm primary" id="btn-activate-profile">Activate Selected Mode</button>
+            <button type="button" class="btn sm" id="btn-save-profile">Bind Current Settings to Mode</button>
+            <span id="profile-status" class="guide-note"></span>
           </div>
 
           <h3>One-Click Presets</h3>
@@ -320,12 +350,14 @@ table.tbl th { color: var(--muted); font-weight: 500; }
 
           <div class="field-row">
             <label for="cfg-ctx">Max Context (tokens)</label>
-            <input id="cfg-ctx" type="number" min="2048" max="262144" step="1024" value="65536">
+            <input id="cfg-ctx" type="number" min="2048" max="1048576" step="1024" value="65536">
           </div>
           <div class="field-row">
             <label for="cfg-kv">KV Cache Format</label>
             <select id="cfg-kv">
               <option value="k8v4" selected>k8v4 (FP8 K + Q4 V — recommended)</option>
+              <option value="auto">auto (Auto k8v4 → K2V1)</option>
+              <option value="k2v1">k2v1 (Two-Tier 500K–1M)</option>
               <option value="fp8">fp8 (FP8 K + FP8 V)</option>
             </select>
           </div>
@@ -345,6 +377,29 @@ table.tbl th { color: var(--muted); font-weight: 500; }
             </select>
           </div>
 
+          <details id="adv-knobs" style="margin:6px 0 10px;">
+            <summary style="cursor:pointer; color:var(--muted); font-size:13px;">Advanced Engine Knobs (TideLM / Lanes / Reserve)</summary>
+            <div style="margin-top:8px;">
+              <div class="field-row">
+                <label for="cfg-expert-mode">Expert Residency</label>
+                <select id="cfg-expert-mode">
+                  <option value="auto" selected>auto (Resident if fits, else TideLM)</option>
+                  <option value="resident">resident (100% VRAM)</option>
+                  <option value="tide_exact">tide_exact (TideLM Exact)</option>
+                  <option value="tide_threshold">tide_threshold (TideLM 0.25)</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <label for="cfg-lanes">Parallel Lanes</label>
+                <input id="cfg-lanes" type="number" min="1" max="8" step="1" value="1">
+              </div>
+              <div class="field-row">
+                <label for="cfg-reserve">Desktop Reserve (MiB)</label>
+                <input id="cfg-reserve" type="number" min="0" max="4096" step="128" value="1024">
+              </div>
+            </div>
+          </details>
+
           <div class="actions-bar">
             <button type="button" class="btn primary" id="btn-load">Load Model</button>
             <button type="button" class="btn danger" id="btn-unload">Unload</button>
@@ -354,9 +409,24 @@ table.tbl th { color: var(--muted); font-weight: 500; }
         </div>
 
         <div class="card">
-          <h2><span>GGUF Inspector &amp; VRAM Advisor</span></h2>
+          <h2><span>Hardware Planner &amp; Checkpoint Inspector</span></h2>
+          <div id="hw-planner" class="hw-planner">
+            <div class="bar-row">
+              <div class="bar-head"><span>VRAM (DXGI Resident)</span><span id="vram-label">—</span></div>
+              <div class="bar-track"><div id="vram-bar" class="bar-fill"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-head"><span>Host RAM Offload</span><span id="ram-label">—</span></div>
+              <div class="bar-track"><div id="ram-bar" class="bar-fill"></div></div>
+            </div>
+            <div class="planner-foot">
+              <span id="est-speed">Est. Speed: —</span>
+              <span id="spill-badge" class="ok-txt">—</span>
+            </div>
+            <div id="plan-notes" class="guide-note"></div>
+          </div>
           <div id="inspect-box">
-            <p class="guide-note">Select or enter a GGUF path and click <b>Inspect</b> to validate architecture, MoE GPU quant types, and 16 GB VRAM budgets.</p>
+            <p class="guide-note">Select or enter a <code>.gguf</code>, <code>.fitq</code>, or native <code>safetensors</code> folder and click <b>Inspect</b>.</p>
           </div>
         </div>
       </div>
@@ -582,20 +652,29 @@ async function refreshStatus() {
     const hw = d.hardware || {};
     const hwPill = $("hw-pill");
     hwPill.className = "pill " + (hw.available ? "ready" : "standby");
+    const ramInfo = hw.system_mem && hw.system_mem.avail_ram_gib ? ` · ${Number(hw.system_mem.avail_ram_gib).toFixed(1)}G RAM free` : "";
     $("hw-text").textContent = hw.available
-      ? `${hw.device_name} (${hw.device_arch || hw.kernel_arch}) · ${Number(hw.total_vram_gib || 0).toFixed(1)} GiB`
+      ? `${hw.device_name} (${hw.device_arch || hw.kernel_arch}) · ${Number(hw.total_vram_gib || 0).toFixed(1)} GiB${ramInfo}`
       : "GPU unavailable";
+
+    if (d.active_profile && $("hdr-profile-select").value !== d.active_profile) {
+      $("hdr-profile-select").value = d.active_profile;
+      ui.activeProfile = d.active_profile;
+      renderModeCards();
+    }
 
     const sp = $("state-pill");
     sp.className = "pill " + ui.state;
     if (ui.state === "ready" && d.ready) {
       const m = d.ready;
-      const fn = (m.gguf_path || m.source || "model").split(/[\\/]/).pop();
+      const cp = m.checkpoint_path || m.gguf_path || m.source || "model";
+      const fn = cp.split(/[\\/]/).pop();
       const ctxK = Math.round((m.max_ctx || 0) / 1024);
-      $("state-text").textContent = `Ready · ${fn} · ${ctxK}K ${m.kv_fmt}${m.spec ? " · DFlash2" : ""}${m.vision ? " · Vision" : ""}${m.ablate_enabled ? " · Ablate ON" : ""}`;
+      const profTag = m.active_profile ? `[${m.active_profile}] ` : "";
+      $("state-text").textContent = `${profTag}Ready · ${fn} · ${ctxK}K ${m.kv_fmt}${m.spec ? " · DFlash2" : ""}${m.vision ? " · Vision" : ""}${m.ablate_enabled ? " · Ablate ON" : ""}`;
       setVisionAvailable(Boolean(m.vision), "The loaded model has no vision tower (for a GGUF, put mmproj-*.gguf next to it or set SMALLTIDE_MMPROJ)");
       $("chat-standby-banner").hidden = true;
-      if (m.gguf_path && !$("cfg-gguf").value) $("cfg-gguf").value = m.gguf_path;
+      if (cp && !$("cfg-gguf").value) { $("cfg-gguf").value = cp; updateHardwarePlan(); }
       if (m.dflash2_dir && !$("cfg-dflash").value) $("cfg-dflash").value = m.dflash2_dir;
       if (!ui.syncedEffort && m.reasoning_effort && ["low", "medium", "high"].includes(m.reasoning_effort)) {
         $("chat-effort").value = m.reasoning_effort;
@@ -966,19 +1045,35 @@ async function scanModels() {
     const d = await r.json();
     box.textContent = "";
     const ggufs = d.gguf_files || [];
+    const natives = d.native_dirs || [];
     const dfs = d.dflash2_dirs || [];
-    if (!ggufs.length && !dfs.length) {
-      box.appendChild(el("span", "guide-note", "No .gguf files or DFlash 2 folders found under ./models or working directory. Use Browse… to pick a file anywhere on disk."));
+    if (!ggufs.length && !natives.length && !dfs.length) {
+      box.appendChild(el("span", "guide-note", "No .gguf/.fitq files, native 21 GB folders, or DFlash 2 folders found under ./models or working directory. Use File… / Folder… to browse anywhere on disk."));
       return;
     }
     for (const g of ggufs) {
       const b = el("button", "chip");
       b.type = "button";
-      b.append(el("span", "", g.name), el("small", "", fmtBytes(g.size_bytes)));
+      const tag = g.kind === "fitq" ? "[FITQ] " : "";
+      b.append(el("span", "", tag + g.name), el("small", "", fmtBytes(g.size_bytes)));
       b.title = g.path;
       b.addEventListener("click", () => {
         $("cfg-gguf").value = g.path;
         inspectModel();
+        updateHardwarePlan();
+      });
+      box.appendChild(b);
+    }
+    for (const nd of natives) {
+      const b = el("button", "chip");
+      b.type = "button";
+      b.append(el("span", "", "Native 21GB: " + nd.name + (nd.has_stide ? "" : " (needs pack)")), el("small", "", fmtBytes(nd.size_bytes)));
+      b.title = nd.path;
+      b.addEventListener("click", () => {
+        $("cfg-gguf").value = nd.path;
+        $("cfg-expert-mode").value = "tide_exact";
+        inspectModel();
+        updateHardwarePlan();
       });
       box.appendChild(b);
     }
@@ -990,6 +1085,7 @@ async function scanModels() {
       b.addEventListener("click", () => {
         $("cfg-dflash").value = df.path;
         $("cfg-spec").value = "1";
+        updateHardwarePlan();
       });
       box.appendChild(b);
     }
@@ -1007,6 +1103,7 @@ function applyPreset(ctx, kv, spec) {
     const match = Number(b.dataset.ctx) === Number(ctx) && b.dataset.kv === kv && (b.dataset.spec === "1") === Boolean(spec);
     b.classList.toggle("active", match);
   }
+  updateHardwarePlan();
 }
 for (const b of document.querySelectorAll(".preset-btn")) {
   b.addEventListener("click", () => applyPreset(Number(b.dataset.ctx), b.dataset.kv, b.dataset.spec === "1"));
@@ -1100,8 +1197,10 @@ async function loadModel() {
     dflash2_dir: $("cfg-dflash").value.trim() || null,
     max_ctx: parseInt($("cfg-ctx").value, 10) || 65536,
     kv_fmt: $("cfg-kv").value,
+    expert_mode: $("cfg-expert-mode").value,
     spec: $("cfg-spec").value === "1",
     reasoning_effort: $("cfg-effort").value,
+    lanes: parseInt($("cfg-lanes").value, 10) || 1,
   };
   $("btn-load").disabled = true;
   $("btn-unload").disabled = true;
@@ -1195,7 +1294,7 @@ async function loadFs(path) {
     ui.currentFsParent = d.parent;
     $("fs-path-input").value = ui.currentFsPath;
     $("fs-up").disabled = d.parent === null || d.parent === undefined;
-    $("fs-use-dir").hidden = ui.browseTarget !== "dflash" || !ui.currentFsPath;
+    $("fs-use-dir").hidden = (ui.browseTarget !== "dflash" && ui.browseTarget !== "native") || !ui.currentFsPath;
 
     const sc = $("fs-shortcuts");
     sc.textContent = "";
@@ -1210,7 +1309,7 @@ async function loadFs(path) {
     for (const e of d.entries || []) {
       const row = el("button", "fs-row");
       row.type = "button";
-      const prefix = e.kind === "drive" ? "[Drive] " : e.kind === "dir" ? (e.is_dflash2 ? "[DFlash2] " : "[Dir] ") : "[GGUF] ";
+      const prefix = e.kind === "drive" ? "[Drive] " : e.kind === "dir" ? (e.is_native_dir ? "[Native 21GB] " : e.is_dflash2 ? "[DFlash2] " : "[Dir] ") : (e.kind === "fitq" ? "[FITQ] " : "[GGUF] ");
       row.append(
         el("span", "name", prefix + e.name),
         el("span", "meta", e.size_bytes ? fmtBytes(e.size_bytes) : ""),
@@ -1221,19 +1320,27 @@ async function loadFs(path) {
             $("cfg-dflash").value = e.path;
             $("cfg-spec").value = "1";
             closeFsModal();
+            updateHardwarePlan();
+          } else if (ui.browseTarget === "native" && e.is_native_dir) {
+            $("cfg-gguf").value = e.path;
+            $("cfg-expert-mode").value = "tide_exact";
+            closeFsModal();
+            inspectModel();
+            updateHardwarePlan();
           } else {
             loadFs(e.path);
           }
-        } else if (e.kind === "gguf" && ui.browseTarget === "gguf") {
+        } else if ((e.kind === "gguf" || e.kind === "fitq") && ui.browseTarget === "gguf") {
           $("cfg-gguf").value = e.path;
           closeFsModal();
           inspectModel();
+          updateHardwarePlan();
         }
       });
       list.appendChild(row);
     }
     if (!(d.entries || []).length) {
-      list.appendChild(el("div", "guide-note", "No subfolders or .gguf files in this directory."));
+      list.appendChild(el("div", "guide-note", "No subfolders or checkpoint files in this directory."));
     }
   } catch (err) {
     list.textContent = "Error: " + err;
@@ -1242,19 +1349,28 @@ async function loadFs(path) {
 
 function openFsModal(target) {
   ui.browseTarget = target;
-  $("fs-title").textContent = target === "dflash" ? "Select DFlash 2 Folder (model.safetensors)" : "Select GGUF Model File";
+  $("fs-title").textContent = target === "dflash"
+    ? "Select DFlash 2 Folder (model.safetensors)"
+    : target === "native"
+      ? "Select Native 21 GB Model Folder (experts.stide + safetensors)"
+      : "Select GGUF or FITQ Model File";
   $("fs-hint").textContent = target === "dflash"
     ? "Click a [DFlash2] folder or open a directory and click Use Current Folder."
-    : "Navigate folders and click a .gguf file.";
+    : target === "native"
+      ? "Click a [Native 21GB] folder or open one and click Use Current Folder."
+      : "Navigate folders and click a .gguf or .fitq file.";
   $("fs-modal").hidden = false;
   const start = target === "dflash"
     ? $("cfg-dflash").value.trim()
-    : "";
+    : target === "native" && $("cfg-gguf").value.trim()
+      ? $("cfg-gguf").value.trim()
+      : "";
   loadFs(start);
 }
 function closeFsModal() { $("fs-modal").hidden = true; }
 
 $("btn-browse-gguf").addEventListener("click", () => openFsModal("gguf"));
+$("btn-browse-native").addEventListener("click", () => openFsModal("native"));
 $("btn-browse-dflash").addEventListener("click", () => openFsModal("dflash"));
 $("fs-close").addEventListener("click", closeFsModal);
 $("fs-cancel").addEventListener("click", closeFsModal);
@@ -1263,8 +1379,15 @@ $("fs-up").addEventListener("click", () => { if (ui.currentFsParent !== null) lo
 $("fs-go").addEventListener("click", () => loadFs($("fs-path-input").value.trim()));
 $("fs-use-dir").addEventListener("click", () => {
   if (ui.currentFsPath) {
-    $("cfg-dflash").value = ui.currentFsPath;
-    $("cfg-spec").value = "1";
+    if (ui.browseTarget === "native") {
+      $("cfg-gguf").value = ui.currentFsPath;
+      $("cfg-expert-mode").value = "tide_exact";
+      inspectModel();
+    } else {
+      $("cfg-dflash").value = ui.currentFsPath;
+      $("cfg-spec").value = "1";
+    }
+    updateHardwarePlan();
   }
   closeFsModal();
 });
@@ -1318,7 +1441,215 @@ function wireCopy(btnId, srcId) {
 wireCopy("copy-opencode", "opencode-snippet");
 wireCopy("copy-curl", "curl-snippet");
 
+// --- Day/Night Profiles & Live Hardware Planner ---
+ui.profiles = [];
+ui.activeProfile = "daily";
+ui.selectedProfile = "daily";
+
+function kvModeToSelect(km) {
+  if (!km || !km.mode) return "k8v4";
+  if (km.mode === "auto_k2v1") return "auto";
+  return km.mode;
+}
+
+function expertModeToSelect(em) {
+  if (!em || !em.mode) return "auto";
+  return em.mode;
+}
+
+function applyProfileToForm(p) {
+  if (!p) return;
+  ui.selectedProfile = p.id;
+  if (p.model_path) $("cfg-gguf").value = p.model_path;
+  if (p.dflash2_dir) $("cfg-dflash").value = p.dflash2_dir;
+  $("cfg-ctx").value = String(p.max_ctx || 65536);
+  $("cfg-kv").value = kvModeToSelect(p.kv_mode);
+  $("cfg-expert-mode").value = expertModeToSelect(p.expert_mode);
+  $("cfg-spec").value = p.spec ? "1" : "0";
+  if (p.reasoning_effort) $("cfg-effort").value = p.reasoning_effort;
+  $("cfg-lanes").value = String(p.lanes || 1);
+  $("cfg-reserve").value = String(p.desktop_reserve_mib || 1024);
+  renderModeCards();
+  updateHardwarePlan();
+}
+
+function renderModeCards() {
+  const box = $("mode-cards");
+  if (!box) return;
+  box.textContent = "";
+  const icon = id => id === "daily" ? "⚡ " : id === "night" ? "🌙 " : id === "fast" ? "🚀 " : id === "native" ? "💎 " : "⚙ ";
+  for (const p of ui.profiles) {
+    const b = el("button", "mode-card" + (p.id === ui.selectedProfile ? " active" : ""));
+    b.type = "button";
+    const top = el("div", "mc-top");
+    const badge = p.id === ui.activeProfile ? "ACTIVE" : (p.id === ui.selectedProfile ? "SELECTED" : "");
+    top.append(el("span", "", icon(p.id) + p.label), el("small", p.id === ui.activeProfile ? "ok-txt" : "", badge));
+    const ctxK = Math.round((p.max_ctx || 0) / 1024);
+    const kv = kvModeToSelect(p.kv_mode);
+    const sub = el("div", "mc-sub", `${ctxK}K · ${kv} · effort=${p.reasoning_effort} · ${expertModeToSelect(p.expert_mode)}`);
+    b.title = p.description || p.id;
+    b.append(top, sub);
+    b.addEventListener("click", () => applyProfileToForm(p));
+    box.appendChild(b);
+  }
+}
+
+async function loadProfiles() {
+  try {
+    const r = await fetch("/api/profiles");
+    if (!r.ok) return;
+    const d = await r.json();
+    ui.profiles = d.profiles || [];
+    ui.activeProfile = d.active_id || "daily";
+    ui.selectedProfile = ui.activeProfile;
+    const sel = $("hdr-profile-select");
+    if (sel && ui.profiles.length) {
+      sel.textContent = "";
+      for (const p of ui.profiles) {
+        const opt = el("option", "", `Profile: ${p.label} (${p.id})`);
+        opt.value = p.id;
+        sel.appendChild(opt);
+      }
+      sel.value = ui.activeProfile;
+    }
+    renderModeCards();
+    updateHardwarePlan();
+  } catch (_) {}
+}
+
+async function activateProfile(profileId) {
+  if (!profileId) return;
+  const prev = ui.activeProfile;
+  $("profile-status").textContent = `Switching to ${profileId}…`;
+  try {
+    const r = await fetch("/api/profile/activate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: profileId, timeout_ms: 30000 }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) {
+      $("hdr-profile-select").value = prev;
+      $("profile-status").textContent = (d.error && d.error.message) || `Failed (${r.status})`;
+      return;
+    }
+    ui.activeProfile = d.active_profile || profileId;
+    ui.selectedProfile = ui.activeProfile;
+    $("hdr-profile-select").value = ui.activeProfile;
+    const modeNote = d.hot_swapped ? "hot-swapped (<1ms)" : "reloaded";
+    $("profile-status").textContent = `Active: ${ui.activeProfile} (${modeNote}).`;
+    if (d.model_info && d.model_info.reasoning_effort) {
+      $("chat-effort").value = d.model_info.reasoning_effort;
+    }
+    await loadProfiles();
+    await refreshStatus();
+  } catch (e) {
+    $("hdr-profile-select").value = prev;
+    $("profile-status").textContent = "Switch error: " + e;
+  }
+}
+
+async function saveCurrentToProfile() {
+  const id = ui.selectedProfile || $("hdr-profile-select").value || "daily";
+  const cur = ui.profiles.find(p => p.id === id) || { id, label: id, description: "" };
+  const kvVal = $("cfg-kv").value;
+  const kvMode = kvVal === "auto" ? { mode: "auto_k2v1", exact_tail_tokens: 49152 } : { mode: kvVal };
+  const emVal = $("cfg-expert-mode").value;
+  const expertMode = emVal === "tide_threshold" ? { mode: "tide_threshold", threshold: 0.25 } : { mode: emVal };
+  const payload = {
+    id,
+    label: cur.label || id,
+    description: cur.description || "",
+    model_path: $("cfg-gguf").value.trim() || cur.model_path || null,
+    dflash2_dir: $("cfg-dflash").value.trim() || null,
+    max_ctx: parseInt($("cfg-ctx").value, 10) || 65536,
+    kv_mode: kvMode,
+    expert_mode: expertMode,
+    spec: $("cfg-spec").value === "1",
+    reasoning_effort: $("cfg-effort").value || "medium",
+    desktop_reserve_mib: parseInt($("cfg-reserve").value, 10) || 1024,
+    lanes: parseInt($("cfg-lanes").value, 10) || 1,
+  };
+  try {
+    const r = await fetch("/api/profiles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      $("profile-status").textContent = `Saved settings to profile '${id}'.`;
+      await loadProfiles();
+    } else {
+      $("profile-status").textContent = (d.error && d.error.message) || "Save failed";
+    }
+  } catch (e) {
+    $("profile-status").textContent = "Save error: " + e;
+  }
+}
+
+let planTimer = null;
+function updateHardwarePlan() {
+  clearTimeout(planTimer);
+  planTimer = setTimeout(runHardwarePlan, 80);
+}
+
+async function runHardwarePlan() {
+  try {
+    const body = {
+      model_path: $("cfg-gguf").value.trim() || null,
+      max_ctx: parseInt($("cfg-ctx").value, 10) || 65536,
+      kv_mode: $("cfg-kv").value,
+      expert_mode: $("cfg-expert-mode").value,
+      spec: $("cfg-spec").value === "1",
+      lanes: parseInt($("cfg-lanes").value, 10) || 1,
+      desktop_reserve_mib: parseInt($("cfg-reserve").value, 10) || 1024,
+    };
+    const r = await fetch("/api/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) return;
+    const d = await r.json();
+    const p = d.plan;
+    if (!p) return;
+    const vPct = Math.min(100, (p.vram_total_gib / Math.max(0.1, p.vram_budget_gib)) * 100);
+    const vBar = $("vram-bar");
+    vBar.style.width = vPct.toFixed(1) + "%";
+    vBar.className = "bar-fill " + (p.will_spill_vram ? "bad" : vPct > 88 ? "warn" : "");
+    $("vram-label").textContent = `${p.vram_total_gib.toFixed(2)} / ${p.vram_budget_gib.toFixed(2)} GiB (weights ${p.vram_weights_gib.toFixed(2)} + KV ${p.vram_kv_gib.toFixed(2)})`;
+
+    const rPct = Math.min(100, (p.ram_offload_gib / Math.max(0.1, p.ram_avail_gib)) * 100);
+    const rBar = $("ram-bar");
+    rBar.style.width = rPct.toFixed(1) + "%";
+    rBar.className = "bar-fill " + (p.will_exceed_ram ? "bad" : rPct > 80 ? "warn" : "");
+    $("ram-label").textContent = `${p.ram_offload_gib.toFixed(2)} / ${p.ram_avail_gib.toFixed(2)} GiB free DDR`;
+
+    const useSpec = $("cfg-spec").value === "1";
+    $("est-speed").textContent = useSpec
+      ? `Est. Speed: ~${p.est_spec_tps.toFixed(0)} tok/s DFlash2 (~${p.est_plain_tps.toFixed(0)} plain)`
+      : `Est. Speed: ~${p.est_plain_tps.toFixed(0)} tok/s Plain T=1`;
+    const badge = $("spill-badge");
+    badge.className = p.will_spill_vram || p.will_exceed_ram ? "bad-txt" : "ok-txt";
+    badge.textContent = p.will_spill_vram
+      ? "⚠ WDDM Spill Risk"
+      : p.will_exceed_ram
+        ? "⚠ RAM Tight"
+        : `✅ 0 Spill (${p.resolved_experts.mode})`;
+    $("plan-notes").textContent = (p.notes || []).join(" · ");
+  } catch (_) {}
+}
+
+$("hdr-profile-select").addEventListener("change", ev => activateProfile(ev.target.value));
+$("btn-activate-profile").addEventListener("click", () => activateProfile(ui.selectedProfile || $("hdr-profile-select").value));
+$("btn-save-profile").addEventListener("click", saveCurrentToProfile);
+for (const id of ["cfg-gguf", "cfg-ctx", "cfg-kv", "cfg-spec", "cfg-expert-mode", "cfg-lanes", "cfg-reserve"]) {
+  $(id).addEventListener("change", updateHardwarePlan);
+}
+
 refreshStatus();
+loadProfiles();
 scanModels();
 setInterval(refreshStatus, 2000);
 </script>

@@ -2,6 +2,7 @@ mod chat_format;
 mod expert_map;
 mod image;
 mod prefix_cache;
+pub mod profiles;
 mod server;
 mod settings;
 mod webui;
@@ -148,6 +149,9 @@ fn main() {
         Some("serve") => {
             server::run_serve(&args[2..]);
         }
+        Some("mode") => {
+            run_mode_cmd(&args[2..]);
+        }
         Some("pack") => {
             let (Some(src), Some(dst)) = (args.get(2), args.get(3)) else {
                 eprintln!("Usage: smalltide-cli pack <model.safetensors> <out.stide>");
@@ -221,6 +225,7 @@ fn main() {
             println!("  gguf-probe [gguf] [opts]      Replay golden C0 parity probes into artifacts/candidate.json");
             println!("  run -p <prompt> [-n N] [--temp T] [--effort E] [--raw]   Generate once (config: .env)");
             println!("  serve [env-file] [--open]     Serve Web UI & OpenAI API as inkling-2-mini (default: .env / standby)");
+            println!("  mode [status|list|<profile>]  Query or switch Day/Night server profile (default: .env host/port)");
             println!("  vram-probe                    Measure resident vs system-memory-backed VRAM");
             println!("  inspect <file.safetensors>    Inspect tensor names, dtypes, and shapes");
             println!("Options:");
@@ -3430,5 +3435,139 @@ mod cli_tests {
         let (p, a) = extract_env_flag(sv(&["smalltide-cli", "serve", "--unknown"]));
         assert_eq!(p, None);
         assert_eq!(a, sv(&["smalltide-cli", "serve", "--unknown"]));
+    }
+
+    #[test]
+    fn parses_mode_cli_args() {
+        let (action, host, port, timeout) = super::parse_mode_args(
+            &sv(&["night", "--host", "127.0.0.1", "--port", "8891", "--timeout-ms", "5000"]),
+            "127.0.0.1",
+            8890,
+        );
+        assert_eq!(action, "night");
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, 8891);
+        assert_eq!(timeout, 5000);
+    }
+}
+
+fn parse_mode_args(args: &[String], default_host: &str, default_port: u16) -> (String, String, u16, u64) {
+    let mut action = String::from("status");
+    let mut host = default_host.to_string();
+    let mut port = default_port;
+    let mut timeout_ms = 30_000u64;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" if i + 1 < args.len() => {
+                host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" if i + 1 < args.len() => {
+                port = args[i + 1].parse().unwrap_or(default_port);
+                i += 2;
+            }
+            "--timeout-ms" if i + 1 < args.len() => {
+                timeout_ms = args[i + 1].parse().unwrap_or(30_000);
+                i += 2;
+            }
+            a if !a.starts_with('-') => {
+                action = a.to_string();
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    (action, host, port, timeout_ms)
+}
+
+fn http_request_json(host: &str, port: u16, method: &str, path: &str, body: Option<&str>) -> Result<(u16, serde_json::Value), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let addr = format!("{host}:{port}");
+    let mut stream = TcpStream::connect(&addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
+    stream.flush().map_err(|e| format!("flush: {e}"))?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| format!("read: {e}"))?;
+    let (hdr, resp_body) = raw.split_once("\r\n\r\n").or_else(|| raw.split_once("\n\n")).ok_or_else(|| "malformed HTTP response".to_string())?;
+    let code: u16 = hdr
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let val: serde_json::Value = serde_json::from_str(resp_body.trim()).unwrap_or_else(|_| serde_json::json!({ "raw": resp_body }));
+    Ok((code, val))
+}
+
+fn run_mode_cmd(args: &[String]) {
+    let default_host = std::env::var("SMALLTIDE_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let default_port = std::env::var("SMALLTIDE_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8890);
+    let (action, host, port, timeout_ms) = parse_mode_args(args, &default_host, default_port);
+
+    match action.as_str() {
+        "status" => {
+            let (code, st) = http_request_json(&host, port, "GET", "/api/status", None).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if code != 200 {
+                eprintln!("error: HTTP {code}: {st}");
+                std::process::exit(1);
+            }
+            let active = st["active_profile"].as_str().unwrap_or("daily");
+            let state = st["state"].as_str().unwrap_or("unknown");
+            let effort = st["ready"]["reasoning_effort"].as_str().unwrap_or("-");
+            let ctx = st["ready"]["max_ctx"].as_u64().unwrap_or(0);
+            let kv = st["ready"]["kv_fmt"].as_str().unwrap_or("-");
+            println!("active_profile={active} state={state} max_ctx={ctx} kv={kv} effort={effort}");
+        }
+        "list" => {
+            let (code, profs) = http_request_json(&host, port, "GET", "/api/profiles", None).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if code != 200 {
+                eprintln!("error: HTTP {code}: {profs}");
+                std::process::exit(1);
+            }
+            let active = profs["active_id"].as_str().unwrap_or("");
+            if let Some(arr) = profs["profiles"].as_array() {
+                for p in arr {
+                    let id = p["id"].as_str().unwrap_or("");
+                    let mark = if id == active { "*" } else { " " };
+                    let ctx = p["max_ctx"].as_u64().unwrap_or(0);
+                    let eff = p["reasoning_effort"].as_str().unwrap_or("-");
+                    let label = p["label"].as_str().unwrap_or("");
+                    println!("{mark} {id:<8} ctx={ctx:<7} effort={eff:<6} ({label})");
+                }
+            }
+        }
+        profile => {
+            let body = serde_json::json!({ "profile": profile, "timeout_ms": timeout_ms }).to_string();
+            let (code, resp) = http_request_json(&host, port, "POST", "/api/profile/activate", Some(&body)).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            });
+            if code != 200 || !resp["ok"].as_bool().unwrap_or(false) {
+                let msg = resp["error"]["message"].as_str().unwrap_or("activation failed");
+                eprintln!("error (HTTP {code}): {msg}");
+                std::process::exit(1);
+            }
+            let mode_kind = if resp["hot_swapped"].as_bool().unwrap_or(false) { "hot-swapped (<1ms)" } else { "reloaded" };
+            let eff = resp["model_info"]["reasoning_effort"].as_str().unwrap_or("-");
+            let ctx = resp["model_info"]["max_ctx"].as_u64().unwrap_or(0);
+            println!("profile={profile} ({mode_kind}) max_ctx={ctx} effort={eff}");
+        }
     }
 }

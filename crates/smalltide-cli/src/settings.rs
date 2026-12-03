@@ -252,8 +252,8 @@ impl Settings {
         };
         let kv_v_q4 = match var("SMALLTIDE_KV_FMT").as_deref().unwrap_or("fp8") {
             "fp8" | "k8v8" => false,
-            "k8v4" | "v4" => true,
-            other => bad("SMALLTIDE_KV_FMT", other, "fp8 | k8v4"),
+            "k8v4" | "v4" | "auto" | "auto_k2v1" | "k2v1" | "kvq" => true,
+            other => bad("SMALLTIDE_KV_FMT", other, "fp8 | k8v4 | auto | k2v1"),
         };
         let model_dir = PathBuf::from(var("SMALLTIDE_MODEL_DIR").unwrap_or_else(|| "models/Inkling-2-Mini".into()));
         let priors_path = match var("SMALLTIDE_PRIORS").as_deref() {
@@ -1086,5 +1086,95 @@ pub fn describe_source(loaded: &Option<PathBuf>) {
     match loaded {
         Some(p) => println!("[config] loaded {}", p.display()),
         None => println!("[config] no .env found (using defaults / process environment; see .env.headless.example & .env.monitor.example)"),
+    }
+}
+
+/// Builds a `Settings` instance for loading `profile` inside `serve` / `ProfileManager`.
+pub fn settings_from_profile(profile: &crate::profiles::EngineProfile) -> Result<Settings, String> {
+    let model_path = profile
+        .model_path
+        .as_ref()
+        .ok_or_else(|| format!("profile '{}' has no model_path configured", profile.id))?;
+    let mut s = Settings::from_env();
+    let is_native = model_path.is_dir() || crate::webui::is_native_model_dir(model_path);
+    if is_native {
+        s.model_dir = model_path.clone();
+        s.gguf_path = None;
+        s.fitq_path = None;
+        s.pool_budget = PoolBudget::Resident;
+    } else if Settings::is_fitq_path(model_path) {
+        s.fitq_path = Some(model_path.clone());
+        s.gguf_path = None;
+    } else {
+        s.fitq_path = None;
+        s.gguf_path = Some(model_path.clone());
+    }
+    s.dflash2_dir = profile.dflash2_dir.clone();
+    s.max_ctx = profile.max_ctx.clamp(2048, 1_048_576);
+    s.kv_v_q4 = profile.kv_mode.is_v_q4();
+    s.spec = profile.spec;
+    s.lanes = profile.lanes.max(1);
+    if !is_native && s.spec && s.drafter_kind == "dspark" {
+        s.drafter_kind = "auto".into();
+    }
+    match profile.expert_mode {
+        crate::profiles::ExpertMode::TideExact => s.rescue_policy = RescuePolicy::Exact,
+        crate::profiles::ExpertMode::TideThreshold(t) => s.rescue_policy = RescuePolicy::Threshold(t),
+        crate::profiles::ExpertMode::Auto | crate::profiles::ExpertMode::Resident => {}
+    }
+    let extra = s.lanes.saturating_sub(1);
+    let lctx = s.lane_ctx.min(s.max_ctx).max(1024);
+    s.kv_tokens_override = Some(s.max_ctx + extra * lctx);
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profiles::{EngineProfile, ExpertMode, KvMode};
+
+    #[test]
+    fn settings_from_profile_routes_gguf_fitq_and_native_dir() {
+        let base_dir = std::env::temp_dir().join("fulltide_settings_profile_test");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let native_dir = base_dir.join("native");
+        std::fs::create_dir_all(&native_dir).unwrap();
+
+        let mut p = EngineProfile {
+            id: "native".into(),
+            label: "Native".into(),
+            description: String::new(),
+            model_path: Some(native_dir.clone()),
+            dflash2_dir: None,
+            max_ctx: 65_536,
+            kv_mode: KvMode::AutoK2v1 { exact_tail_tokens: 49_152 },
+            expert_mode: ExpertMode::TideExact,
+            spec: true,
+            reasoning_effort: "high".into(),
+            desktop_reserve_mib: 768,
+            lanes: 2,
+        };
+        let s_nat = settings_from_profile(&p).unwrap();
+        assert_eq!(s_nat.model_dir, native_dir);
+        assert!(s_nat.gguf_path.is_none());
+        assert!(s_nat.fitq_path.is_none());
+        assert_eq!(s_nat.pool_budget, PoolBudget::Resident);
+        assert_eq!(s_nat.rescue_policy, RescuePolicy::Exact);
+        assert!(s_nat.kv_v_q4);
+        assert_eq!(s_nat.lanes, 2);
+
+        p.model_path = Some(base_dir.join("m.fitq"));
+        let s_fitq = settings_from_profile(&p).unwrap();
+        assert_eq!(s_fitq.fitq_path.as_deref(), Some(base_dir.join("m.fitq").as_path()));
+        assert!(s_fitq.gguf_path.is_none());
+
+        p.model_path = Some(base_dir.join("m.gguf"));
+        p.kv_mode = KvMode::Fp8;
+        let s_gguf = settings_from_profile(&p).unwrap();
+        assert_eq!(s_gguf.gguf_path.as_deref(), Some(base_dir.join("m.gguf").as_path()));
+        assert!(s_gguf.fitq_path.is_none());
+        assert!(!s_gguf.kv_v_q4);
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

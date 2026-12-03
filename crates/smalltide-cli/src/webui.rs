@@ -65,16 +65,18 @@ pub struct HardwareInfo {
     pub kernel_arch: String,
     pub total_vram_gib: f64,
     pub free_vram_gib: f64,
+    pub system_mem: crate::profiles::SystemMemoryInfo,
 }
 
 impl HardwareInfo {
     pub fn probe() -> Self {
         let gib = (1u64 << 30) as f64;
+        let system_mem = crate::profiles::SystemMemoryInfo::probe();
         let Ok(rt) = smalltide_backend_hip::HipRuntime::load() else {
-            return Self::unavailable();
+            return Self::unavailable(system_mem);
         };
         let Ok(dev) = rt.select_device() else {
-            return Self::unavailable();
+            return Self::unavailable(system_mem);
         };
         match rt.probe_device(dev) {
             Ok(info) => Self {
@@ -84,12 +86,13 @@ impl HardwareInfo {
                 kernel_arch: info.kernel_arch,
                 total_vram_gib: info.total_vram_bytes as f64 / gib,
                 free_vram_gib: info.free_vram_bytes as f64 / gib,
+                system_mem,
             },
-            Err(_) => Self::unavailable(),
+            Err(_) => Self::unavailable(system_mem),
         }
     }
 
-    fn unavailable() -> Self {
+    fn unavailable(system_mem: crate::profiles::SystemMemoryInfo) -> Self {
         Self {
             available: false,
             device_name: "HIP GPU unavailable".into(),
@@ -97,8 +100,45 @@ impl HardwareInfo {
             kernel_arch: String::new(),
             total_vram_gib: 0.0,
             free_vram_gib: 0.0,
+            system_mem,
         }
     }
+}
+
+/// True when `dir` is a native `Inkling-2-Mini` safetensors/TideLM directory (`>= 8 GiB`
+/// safetensors or `experts.stide` alongside `tokenizer.json`), never a `< 4 GiB` DFlash 2 dir.
+pub fn is_native_model_dir(dir: &Path) -> bool {
+    if !dir.is_dir() || !dir.join("tokenizer.json").is_file() {
+        return false;
+    }
+    if dir.join("experts.stide").is_file() {
+        return true;
+    }
+    const MIN_PRIMARY_ST_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    for name in ["model-00001-of-00001.safetensors", "model.safetensors"] {
+        if let Ok(meta) = std::fs::metadata(dir.join(name)) {
+            if meta.is_file() && meta.len() >= MIN_PRIMARY_ST_BYTES {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn native_dir_total_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for name in [
+        "experts.stide",
+        "model-00001-of-00001.safetensors",
+        "model.safetensors",
+    ] {
+        if let Ok(meta) = std::fs::metadata(dir.join(name)) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 fn is_gguf_file(p: &Path) -> bool {
@@ -237,15 +277,17 @@ pub fn list_fs(path_arg: Option<&str>) -> Result<Value, String> {
         let name = item.file_name().to_string_lossy().into_owned();
         if let Ok(ft) = item.file_type() {
             if ft.is_dir() {
-                let df_size = dflash2_safetensors_bytes(&p);
+                let is_native = is_native_model_dir(&p);
+                let df_size = if is_native { None } else { dflash2_safetensors_bytes(&p) };
                 dirs.push((
                     name.to_ascii_lowercase(),
                     json!({
                         "name": name,
                         "path": p.to_string_lossy(),
                         "kind": "dir",
+                        "is_native_dir": is_native,
                         "is_dflash2": df_size.is_some(),
-                        "size_bytes": df_size.unwrap_or(0),
+                        "size_bytes": if is_native { native_dir_total_bytes(&p) } else { df_size.unwrap_or(0) },
                     }),
                 ));
             } else if ft.is_file() && is_checkpoint_file(&p) {
@@ -286,6 +328,7 @@ fn scan_dir_recursive(
     max_depth: usize,
     seen: &mut HashSet<PathBuf>,
     gguf_files: &mut Vec<(String, Value)>,
+    native_dirs: &mut Vec<(String, Value)>,
     dflash2_dirs: &mut Vec<(String, Value)>,
 ) {
     if depth > max_depth || !dir.is_dir() {
@@ -295,7 +338,23 @@ fn scan_dir_recursive(
     if !seen.insert(canon) {
         return;
     }
-    if let Some(sz) = dflash2_safetensors_bytes(dir) {
+    if is_native_model_dir(dir) {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        let low = name.to_ascii_lowercase();
+        native_dirs.push((
+            low,
+            json!({
+                "name": name,
+                "path": dir.to_string_lossy(),
+                "kind": "native_dir",
+                "has_stide": dir.join("experts.stide").is_file(),
+                "size_bytes": native_dir_total_bytes(dir),
+            }),
+        ));
+    } else if let Some(sz) = dflash2_safetensors_bytes(dir) {
         let name = dir
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -332,22 +391,24 @@ fn scan_dir_recursive(
                 && !is_mmproj_file(&p)
             {
                 let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                let kind = if is_fitq_file(&p) { "fitq" } else { "gguf" };
                 gguf_files.push((
                     low,
                     json!({
                         "name": name,
                         "path": p.to_string_lossy(),
+                        "kind": kind,
                         "size_bytes": sz,
                     }),
                 ));
             } else if ft.is_dir() && depth < max_depth {
-                scan_dir_recursive(&p, depth + 1, max_depth, seen, gguf_files, dflash2_dirs);
+                scan_dir_recursive(&p, depth + 1, max_depth, seen, gguf_files, native_dirs, dflash2_dirs);
             }
         }
     }
 }
 
-/// Scans `./models`, `.` (cwd), and `../models` (if present) for `.gguf` files and DFlash 2 folders.
+/// Scans `./models`, `.` (cwd), and `../models` (if present) for `.gguf`, `.fitq`, native dirs, and DFlash 2 folders.
 pub fn scan_models() -> Value {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut roots = vec![cwd.join("models"), cwd.clone()];
@@ -359,21 +420,32 @@ pub fn scan_models() -> Value {
     }
     let mut seen = HashSet::new();
     let mut gguf_files = Vec::new();
+    let mut native_dirs = Vec::new();
     let mut dflash2_dirs = Vec::new();
     for root in roots {
         if root.is_dir() {
-            scan_dir_recursive(&root, 0, 3, &mut seen, &mut gguf_files, &mut dflash2_dirs);
+            scan_dir_recursive(&root, 0, 3, &mut seen, &mut gguf_files, &mut native_dirs, &mut dflash2_dirs);
         }
     }
     gguf_files.sort_by(|a, b| a.0.cmp(&b.0));
+    native_dirs.sort_by(|a, b| a.0.cmp(&b.0));
     dflash2_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let mut models_combined: Vec<(String, Value)> = Vec::with_capacity(gguf_files.len() + native_dirs.len());
+    models_combined.extend(gguf_files.iter().cloned());
+    models_combined.extend(native_dirs.iter().cloned());
+    models_combined.sort_by(|a, b| a.0.cmp(&b.0));
+
     let gguf_list: Vec<Value> = gguf_files.into_iter().map(|(_, v)| v).collect();
+    let native_list: Vec<Value> = native_dirs.into_iter().map(|(_, v)| v).collect();
+    let models_list: Vec<Value> = models_combined.into_iter().map(|(_, v)| v).collect();
     let dflash_list: Vec<Value> = dflash2_dirs.into_iter().map(|(_, v)| v).collect();
 
     json!({
         "cwd": cwd.to_string_lossy(),
         "gguf_files": gguf_list,
+        "native_dirs": native_list,
+        "models": models_list,
         "dflash2_dirs": dflash_list,
     })
 }
@@ -526,6 +598,7 @@ fn inspect_fitq_header_report(path: &Path) -> Result<Value, String> {
 
     Ok(json!({
         "ok": true,
+        "kind": "fitq",
         "file_name": file_name,
         "file_size_bytes": fitq.file_len,
         "tensor_count": fitq.tensors.len(),
@@ -548,13 +621,83 @@ fn inspect_fitq_header_report(path: &Path) -> Result<Value, String> {
     }))
 }
 
-/// Local GGUF/FITQ header inspector adapter (reads metadata + tensor headers only, <30ms, zero VRAM).
-pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
+fn inspect_native_dir_report(dir: &Path) -> Result<Value, String> {
+    if !dir.is_dir() {
+        return Err(format!("Native model directory not found: '{}'", dir.display()));
+    }
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+    let has_tok = dir.join("tokenizer.json").is_file();
+    let has_stide = dir.join("experts.stide").is_file();
+    let primary_st = ["model-00001-of-00001.safetensors", "model.safetensors"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|p| p.is_file());
+    let mut unsupported_reasons = Vec::<String>::new();
+    if !has_tok {
+        unsupported_reasons.push("missing 'tokenizer.json'".into());
+    }
+    if primary_st.is_none() {
+        unsupported_reasons.push("missing 'model-00001-of-00001.safetensors'".into());
+    }
+    if !has_stide {
+        unsupported_reasons.push("missing 'experts.stide' (run `fulltide pack ...` first)".into());
+    }
+    let supported = unsupported_reasons.is_empty();
+    let unsupported_reason = if supported {
+        None
+    } else {
+        Some(unsupported_reasons.join("; "))
+    };
+    let experts_bytes: u64 = 16_879_222_784; // ~15.72 GiB (NVFP4 layers 0..19 + MXFP8 layers 20..23)
+    let dense_vram_est_bytes: u64 = 1_181_116_006; // ~1.10 GiB FP8 dense + runtime scratch
+    let total_bytes = native_dir_total_bytes(dir);
+    let rec = json!({
+        "label": "64K k8v4 + DFlash2 (TideLM)",
+        "max_ctx": 65_536usize,
+        "kv_fmt": "k8v4",
+        "spec": true,
+        "reason": "Native 21 GB weights exceed 16 GB VRAM — TideLM automatically pins Loop Core in VRAM and streams Prelude/Coda misses from RAM.",
+    });
+
+    Ok(json!({
+        "ok": true,
+        "kind": "native_dir",
+        "file_name": dir_name,
+        "file_size_bytes": total_bytes,
+        "tensor_count": 3072,
+        "arch": "inkling2_native",
+        "supported": supported,
+        "unsupported_reason": unsupported_reason,
+        "unsupported_types": Vec::<String>::new(),
+        "w13_types": ["NVFP4", "MXFP8"],
+        "w2_types": ["NVFP4", "MXFP8"],
+        "has_lm_head": primary_st.is_some(),
+        "lm_head_type": "FP8",
+        "has_stide": has_stide,
+        "experts_bytes": experts_bytes,
+        "dense_vram_est_bytes": dense_vram_est_bytes,
+        "total_vram_est_bytes_at_ctx": Value::Null,
+        "presets": Vec::<Value>::new(),
+        "recommended_preset": rec,
+        "ablate_gguf": Value::Null,
+        "mmproj_gguf": Value::Null,
+        "has_vision": primary_st.is_some(),
+    }))
+}
+
+/// Unified checkpoint inspector (`.gguf`, `.fitq`, or native `safetensors`/`.stide` directory).
+pub fn inspect_checkpoint_report(path: &Path) -> Result<Value, String> {
+    if path.is_dir() {
+        return inspect_native_dir_report(path);
+    }
     if is_fitq_file(path) {
         return inspect_fitq_header_report(path);
     }
     if !path.is_file() {
-        return Err(format!("GGUF file not found: '{}'", path.display()));
+        return Err(format!("Checkpoint file or folder not found: '{}'", path.display()));
     }
     let gguf = smalltide_io::gguf::Gguf::open(path).map_err(|e| format!("failed to open GGUF: {e}"))?;
     let file_name = path
@@ -657,6 +800,7 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
 
     Ok(json!({
         "ok": true,
+        "kind": "gguf",
         "file_name": file_name,
         "file_size_bytes": gguf.file_size,
         "tensor_count": gguf.tensors.len(),
@@ -676,6 +820,11 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
         "ablate_gguf": ablate_gguf,
         "mmproj_gguf": mmproj_gguf,
     }))
+}
+
+/// Backward-compatible alias for `inspect_checkpoint_report`.
+pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
+    inspect_checkpoint_report(path)
 }
 
 #[derive(Deserialize)]
@@ -728,7 +877,11 @@ pub fn save_dotenv_file(req: &SaveConfigReq) -> Result<PathBuf, String> {
 
     let mut out = String::new();
     out.push_str("# FullTide configuration (generated by Web UI)\n");
-    if crate::settings::Settings::is_fitq_path(Path::new(&gguf)) {
+    let cp = Path::new(&gguf);
+    if is_native_model_dir(cp) || cp.is_dir() {
+        out.push_str(&format!("SMALLTIDE_MODEL_DIR={gguf}\n"));
+        out.push_str("SMALLTIDE_POOL_BUDGET=resident\n");
+    } else if crate::settings::Settings::is_fitq_path(cp) {
         out.push_str(&format!("SMALLTIDE_FITQ={gguf}\n"));
     } else {
         out.push_str(&format!("SMALLTIDE_GGUF={gguf}\n"));
@@ -815,8 +968,9 @@ mod tests {
 
         let mut seen = HashSet::new();
         let mut ggufs = Vec::new();
+        let mut native = Vec::new();
         let mut dflash = Vec::new();
-        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut dflash);
+        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut native, &mut dflash);
         assert_eq!(ggufs.len(), 1);
         assert_eq!(ggufs[0].1["name"], "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf");
 
@@ -839,11 +993,73 @@ mod tests {
 
         let mut seen = HashSet::new();
         let mut ggufs = Vec::new();
+        let mut native = Vec::new();
         let mut dflash = Vec::new();
-        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut dflash);
+        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut native, &mut dflash);
         assert_eq!(ggufs.len(), 1);
         assert_eq!(ggufs[0].1["name"], "Inkling-2-Mini-FITQ-2.89bpw.fitq");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_classifies_native_dir_and_excludes_dflash2() {
+        use std::collections::HashSet;
+        let base = std::env::temp_dir().join("fulltide_webui_native_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let native_dir = base.join("Inkling-2-Mini-Native");
+        let dflash_dir = base.join("Inkling-2-Mini-DFlash2");
+        std::fs::create_dir_all(&native_dir).unwrap();
+        std::fs::create_dir_all(&dflash_dir).unwrap();
+
+        std::fs::write(native_dir.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(native_dir.join("experts.stide"), b"stide").unwrap();
+        std::fs::write(native_dir.join("model-00001-of-00001.safetensors"), b"st").unwrap();
+
+        // DFlash 2 also has model.safetensors (< 4 GiB) + optional tokenizer, must not be native_dir
+        std::fs::write(dflash_dir.join("model.safetensors"), b"df2").unwrap();
+        std::fs::write(dflash_dir.join("tokenizer.json"), b"{}").unwrap();
+
+        assert!(super::is_native_model_dir(&native_dir));
+        assert!(!super::is_native_model_dir(&dflash_dir));
+
+        let mut seen = HashSet::new();
+        let mut ggufs = Vec::new();
+        let mut natives = Vec::new();
+        let mut dflash = Vec::new();
+        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut natives, &mut dflash);
+        assert_eq!(natives.len(), 1);
+        assert_eq!(natives[0].1["name"], "Inkling-2-Mini-Native");
+        assert_eq!(natives[0].1["has_stide"], true);
+        assert_eq!(dflash.len(), 1);
+        assert_eq!(dflash[0].1["name"], "Inkling-2-Mini-DFlash2");
+
+        let rep_ok = super::inspect_checkpoint_report(&native_dir).unwrap();
+        assert_eq!(rep_ok["kind"], "native_dir");
+        assert_eq!(rep_ok["supported"], true);
+
+        std::fs::remove_file(native_dir.join("experts.stide")).unwrap();
+        let rep_no_stide = super::inspect_checkpoint_report(&native_dir).unwrap();
+        assert_eq!(rep_no_stide["kind"], "native_dir");
+        assert_eq!(rep_no_stide["supported"], false);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn webui_html_contains_profile_and_planner_controls() {
+        for needle in [
+            "id=\"hdr-profile-select\"",
+            "id=\"mode-cards\"",
+            "id=\"vram-bar\"",
+            "id=\"ram-bar\"",
+            "/api/plan",
+            "/api/profile/activate",
+        ] {
+            assert!(
+                super::PAGE.contains(needle),
+                "webui.html missing required control/endpoint marker: {needle}"
+            );
+        }
     }
 }

@@ -41,6 +41,9 @@ fn notify_expert_map_polled() {
 pub struct ModelInfo {
     pub source: String,
     pub gguf_path: Option<String>,
+    pub checkpoint_path: Option<String>,
+    pub active_profile: String,
+    pub expert_mode: String,
     pub dflash2_dir: Option<String>,
     pub max_ctx: usize,
     pub kv_fmt: String,
@@ -85,14 +88,42 @@ pub struct SharedServerState {
     pub lifecycle: Mutex<ServerLifecycle>,
     pub hardware: Mutex<crate::webui::HardwareInfo>,
     pub reasoning_effort: RwLock<Option<String>>,
+    pub profiles: Mutex<crate::profiles::ProfileStore>,
+    pub profiles_path: PathBuf,
+    pub loaded_profile: Mutex<Option<crate::profiles::EngineProfile>>,
+    pub in_flight: (Mutex<usize>, std::sync::Condvar),
+    pub profile_switch_lock: Mutex<()>,
     pub host: String,
     pub port: u16,
+}
+
+struct InFlightGuard<'a> {
+    shared: &'a SharedServerState,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn enter(shared: &'a SharedServerState) -> Self {
+        let mut g = shared.in_flight.0.lock().unwrap();
+        *g += 1;
+        Self { shared }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.shared.in_flight.0.lock().unwrap();
+        *g = g.saturating_sub(1);
+        if *g == 0 {
+            self.shared.in_flight.1.notify_all();
+        }
+    }
 }
 
 impl SharedServerState {
     fn status_json(&self) -> Value {
         let lc = self.lifecycle.lock().unwrap().clone();
         let hw = self.hardware.lock().unwrap().clone();
+        let active_profile = self.profiles.lock().unwrap().active_id.clone();
         let (state, loading, ready, error) = match lc {
             ServerLifecycle::Standby => ("standby", Value::Null, Value::Null, Value::Null),
             ServerLifecycle::Loading {
@@ -124,6 +155,7 @@ impl SharedServerState {
         json!({
             "state": state,
             "model": SERVED_MODEL_NAME,
+            "active_profile": active_profile,
             "loading": loading,
             "ready": ready,
             "error": error,
@@ -288,6 +320,12 @@ enum EngineCommand {
         reasoning_effort: Option<String>,
         reply_tx: Sender<Result<ModelInfo, String>>,
     },
+    UpdateMetadata {
+        profile_id: String,
+        reasoning_effort: String,
+        max_ctx: usize,
+        reply_tx: Sender<Result<ModelInfo, String>>,
+    },
     Unload {
         reply_tx: Sender<Value>,
     },
@@ -295,6 +333,8 @@ enum EngineCommand {
 
 #[derive(Deserialize)]
 struct ChatCompletionReq {
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -324,6 +364,8 @@ struct ChatCompletionReq {
 
 #[derive(Deserialize)]
 struct CompletionReq {
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     prompt: Value,
     #[serde(default)]
@@ -908,22 +950,86 @@ pub fn run_serve(args: &[String]) {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    let profiles_path = crate::profiles::ProfileStore::default_store_path();
+    let mut store = crate::profiles::ProfileStore::load_or_default(&profiles_path);
+    let has_model = s.has_startup_model();
+    let startup_profile = if has_model {
+        let cp = s
+            .active_fitq_path()
+            .or(s.gguf_path.as_ref())
+            .unwrap_or(&s.model_dir)
+            .clone();
+        let eff = init_effort.clone().unwrap_or_else(|| "medium".into());
+        let exp_mode = if cp.is_dir() {
+            match s.rescue_policy {
+                RescuePolicy::Exact => crate::profiles::ExpertMode::TideExact,
+                RescuePolicy::Threshold(t) => crate::profiles::ExpertMode::TideThreshold(t),
+                RescuePolicy::Disabled => crate::profiles::ExpertMode::Auto,
+            }
+        } else {
+            crate::profiles::ExpertMode::Auto
+        };
+        let kv_mode = if s.kv_v_q4 {
+            crate::profiles::KvMode::K8v4
+        } else {
+            crate::profiles::KvMode::Fp8
+        };
+        if let Some(active) = store.active_mut() {
+            if active.model_path.is_none() {
+                active.model_path = Some(cp.clone());
+                if s.dflash2_dir.is_some() {
+                    active.dflash2_dir = s.dflash2_dir.clone();
+                }
+                active.max_ctx = s.max_ctx;
+                active.kv_mode = kv_mode;
+                active.spec = s.spec;
+                active.lanes = s.lanes;
+                active.reasoning_effort = eff.clone();
+                if cp.is_dir() {
+                    active.expert_mode = exp_mode;
+                }
+            }
+        }
+        Some(crate::profiles::EngineProfile {
+            id: store.active_id.clone(),
+            label: store.active().map(|p| p.label.clone()).unwrap_or_else(|| "Daily".into()),
+            description: String::new(),
+            model_path: Some(cp),
+            dflash2_dir: s.dflash2_dir.clone(),
+            max_ctx: s.max_ctx,
+            kv_mode,
+            expert_mode: exp_mode,
+            spec: s.spec,
+            reasoning_effort: eff,
+            desktop_reserve_mib: 1024,
+            lanes: s.lanes,
+        })
+    } else {
+        None
+    };
 
     let shared = Arc::new(SharedServerState {
         lifecycle: Mutex::new(ServerLifecycle::Standby),
         hardware: Mutex::new(hw),
         reasoning_effort: RwLock::new(init_effort),
+        profiles: Mutex::new(store),
+        profiles_path,
+        loaded_profile: Mutex::new(None),
+        in_flight: (Mutex::new(0), std::sync::Condvar::new()),
+        profile_switch_lock: Mutex::new(()),
         host: host.clone(),
         port,
     });
 
-    let has_model = s.has_startup_model();
     let initial_loaded = if has_model && !open_ui {
         let src_disp = s.active_fitq_path().or(s.gguf_path.as_ref()).unwrap_or(&s.model_dir);
         println!("Loading tokenizer, dense weights, and expert pools from {} ...", src_disp.display());
         let t0 = Instant::now();
         match crate::settings::try_build_engine(&s, s.lanes) {
-            Ok(loaded) => Some((loaded, s.clone(), t0.elapsed().as_secs_f64())),
+            Ok(loaded) => {
+                *shared.loaded_profile.lock().unwrap() = startup_profile.clone();
+                Some((loaded, s.clone(), t0.elapsed().as_secs_f64()))
+            }
             Err(e) => {
                 eprintln!("[standby] startup model load failed ({e}); starting Web UI in standby/error mode");
                 *shared.lifecycle.lock().unwrap() = ServerLifecycle::Error(e);
@@ -1553,6 +1659,22 @@ fn init_loaded_worker_state(
         .unwrap()
         .clone()
         .unwrap_or_else(|| "medium".into());
+    let active_prof = shared.profiles.lock().unwrap().active().cloned();
+    let active_profile_id = active_prof.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| "daily".into());
+    let expert_mode_label = if engine.fitq_experts.is_some() || engine.gguf_experts.is_some() {
+        "resident".to_string()
+    } else {
+        active_prof
+            .as_ref()
+            .map(|p| p.expert_mode.as_str().to_string())
+            .unwrap_or_else(|| "tide".into())
+    };
+    let cp_path = fitq_path
+        .as_ref()
+        .or(s.gguf_path.as_ref())
+        .unwrap_or(&s.model_dir)
+        .to_string_lossy()
+        .into_owned();
     let ab_ref = engine.ablation.as_ref();
     let model_info = ModelInfo {
         source: if fitq_path.is_some() { "fitq".into() } else if is_gguf { "gguf".into() } else { "stide".into() },
@@ -1560,6 +1682,9 @@ fn init_loaded_worker_state(
             .as_ref()
             .or(s.gguf_path.as_ref())
             .map(|p| p.to_string_lossy().into_owned()),
+        checkpoint_path: Some(cp_path),
+        active_profile: active_profile_id,
+        expert_mode: expert_mode_label,
         dflash2_dir: s.dflash2_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
         max_ctx: s.max_ctx,
         kv_fmt: if s.kv_v_q4 { "k8v4".into() } else { "fp8".into() },
@@ -1813,8 +1938,26 @@ fn engine_worker_loop(
                         }
                     }
                 }
+                EngineCommand::UpdateMetadata {
+                    profile_id,
+                    reasoning_effort,
+                    max_ctx,
+                    reply_tx,
+                } => {
+                    let Some(st) = loaded.as_mut() else {
+                        let _ = reply_tx.send(Err("engine is in standby".into()));
+                        continue;
+                    };
+                    st.model_info.active_profile = profile_id;
+                    st.model_info.reasoning_effort = reasoning_effort;
+                    st.model_info.max_ctx = max_ctx;
+                    let info = st.model_info.clone();
+                    *shared.lifecycle.lock().unwrap() = ServerLifecycle::Ready { model_info: info.clone() };
+                    let _ = reply_tx.send(Ok(info));
+                }
                 EngineCommand::Unload { reply_tx } => {
                     drop_loaded_worker_state(&mut loaded, &mut queue, &shared);
+                    *shared.loaded_profile.lock().unwrap() = None;
                     *shared.lifecycle.lock().unwrap() = ServerLifecycle::Standby;
                     println!("[standby] model unloaded; VRAM freed");
                     let _ = reply_tx.send(json!({ "ok": true, "state": "standby" }));
@@ -3192,11 +3335,353 @@ struct LoadEngineReq {
     #[serde(default)]
     kv_fmt: Option<String>,
     #[serde(default)]
+    expert_mode: Option<String>,
+    #[serde(default)]
     spec: Option<bool>,
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
     lanes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ActivateProfileReq {
+    profile: String,
+    #[serde(default = "default_activate_timeout_ms")]
+    timeout_ms: u64,
+}
+
+fn default_activate_timeout_ms() -> u64 {
+    30_000
+}
+
+#[derive(Deserialize)]
+struct PlanReq {
+    #[serde(default)]
+    model_path: Option<String>,
+    #[serde(default)]
+    max_ctx: Option<usize>,
+    #[serde(default)]
+    kv_mode: Option<String>,
+    #[serde(default)]
+    expert_mode: Option<String>,
+    #[serde(default)]
+    spec: Option<bool>,
+    #[serde(default)]
+    lanes: Option<usize>,
+    #[serde(default)]
+    desktop_reserve_mib: Option<usize>,
+}
+
+fn wait_for_in_flight_zero(shared: &SharedServerState, timeout_ms: u64) -> bool {
+    let (lock, cvar) = &shared.in_flight;
+    let mut guard = lock.lock().unwrap();
+    if *guard == 0 {
+        return true;
+    }
+    if timeout_ms == 0 {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    while *guard > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (g, res) = cvar.wait_timeout(guard, deadline - now).unwrap();
+        guard = g;
+        if res.timed_out() && *guard > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn activate_profile_locked(
+    profile_id: &str,
+    timeout_ms: u64,
+    shared: &SharedServerState,
+    cmd_tx: &Sender<EngineCommand>,
+) -> Result<Value, (u16, &'static str, String)> {
+    let _switch_guard = shared.profile_switch_lock.lock().unwrap();
+    let mut target = {
+        let store = shared.profiles.lock().unwrap();
+        store
+            .profiles
+            .get(profile_id)
+            .cloned()
+            .ok_or_else(|| (404, "profile_not_found", format!("unknown profile '{profile_id}'")))?
+    };
+
+    let current_loaded = shared.loaded_profile.lock().unwrap().clone();
+    if target.model_path.is_none() {
+        if let Some(ref cur) = current_loaded {
+            if cur.model_path.is_some() {
+                target.model_path = cur.model_path.clone();
+                if target.dflash2_dir.is_none() {
+                    target.dflash2_dir = cur.dflash2_dir.clone();
+                }
+            }
+        }
+    }
+
+    if let Some(ref cur) = current_loaded {
+        if cur.can_hot_swap_metadata(&target) {
+            let (tx, rx) = mpsc::channel();
+            cmd_tx
+                .send(EngineCommand::UpdateMetadata {
+                    profile_id: target.id.clone(),
+                    reasoning_effort: target.reasoning_effort.clone(),
+                    max_ctx: target.max_ctx,
+                    reply_tx: tx,
+                })
+                .map_err(|_| (500, "engine_down", "engine worker down".to_string()))?;
+            let info = rx
+                .recv()
+                .map_err(|_| (500, "engine_down", "engine worker disconnected".to_string()))?
+                .map_err(|e| (500, "server_error", e))?;
+            *shared.reasoning_effort.write().unwrap() = Some(target.reasoning_effort.clone());
+            *shared.loaded_profile.lock().unwrap() = Some(target.clone());
+            {
+                let mut store = shared.profiles.lock().unwrap();
+                store.active_id = target.id.clone();
+                let _ = store.save(&shared.profiles_path);
+            }
+            return Ok(json!({
+                "ok": true,
+                "active_profile": target.id,
+                "hot_swapped": true,
+                "reloaded": false,
+                "model_info": info,
+            }));
+        }
+    }
+
+    let Some(ref model_path) = target.model_path else {
+        return Err((
+            400,
+            "missing_model_path",
+            format!(
+                "profile '{}' has no model_path configured; bind a model in WebUI or profiles.json",
+                target.id
+            ),
+        ));
+    };
+
+    // Pre-flight validation BEFORE waiting on streams or unloading the currently loaded engine.
+    let rep = crate::webui::inspect_checkpoint_report(model_path)
+        .map_err(|e| (400, "invalid_model_path", e))?;
+    if !rep["supported"].as_bool().unwrap_or(false) {
+        let reason = rep["unsupported_reason"]
+            .as_str()
+            .unwrap_or("unsupported checkpoint")
+            .to_string();
+        return Err((400, "unsupported_model", reason));
+    }
+    if let Some(ref df) = target.dflash2_dir {
+        if !df.join("model.safetensors").is_file() && !df.is_file() {
+            return Err((
+                400,
+                "invalid_drafter_path",
+                format!("DFlash 2 model.safetensors not found in '{}'", df.display()),
+            ));
+        }
+    }
+
+    if !wait_for_in_flight_zero(shared, timeout_ms) {
+        return Err((
+            409,
+            "engine_busy",
+            "cannot switch profile while generation is in flight".into(),
+        ));
+    }
+
+    let load_s = crate::settings::settings_from_profile(&target)
+        .map_err(|e| (400, "invalid_profile", e))?;
+    {
+        let mut store = shared.profiles.lock().unwrap();
+        store.active_id = target.id.clone();
+    }
+    let (tx, rx) = mpsc::channel();
+    cmd_tx
+        .send(EngineCommand::Load {
+            settings: load_s,
+            reasoning_effort: Some(target.reasoning_effort.clone()),
+            reply_tx: tx,
+        })
+        .map_err(|_| (500, "engine_down", "engine worker down".to_string()))?;
+
+    let info = rx
+        .recv()
+        .map_err(|_| (500, "engine_down", "engine worker disconnected".to_string()))?
+        .map_err(|e| (500, "server_error", e))?;
+    *shared.loaded_profile.lock().unwrap() = Some(target.clone());
+    {
+        let store = shared.profiles.lock().unwrap();
+        let _ = store.save(&shared.profiles_path);
+    }
+    Ok(json!({
+        "ok": true,
+        "active_profile": target.id,
+        "hot_swapped": false,
+        "reloaded": true,
+        "model_info": info,
+    }))
+}
+
+fn v1_models_json(shared: &SharedServerState) -> Value {
+    let store = shared.profiles.lock().unwrap();
+    let active_id = store.active_id.clone();
+    let created = unix_secs();
+    let data: Vec<Value> = store
+        .virtual_model_ids()
+        .into_iter()
+        .map(|(id, prof_id)| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": created,
+                "owned_by": "fulltide",
+                "profile": prof_id,
+                "active": prof_id == active_id,
+            })
+        })
+        .collect();
+    json!({
+        "object": "list",
+        "active_profile": active_id,
+        "data": data,
+    })
+}
+
+fn maybe_switch_for_requested_model(
+    stream: &mut TcpStream,
+    requested_model: Option<&str>,
+    shared: &SharedServerState,
+    cmd_tx: &Sender<EngineCommand>,
+) -> bool {
+    let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let resolved = {
+        let store = shared.profiles.lock().unwrap();
+        let active_id = store.active_id.clone();
+        store.resolve_model_alias(raw).map(|p| (p.id.clone(), active_id))
+    };
+    let Some((target_id, active_id)) = resolved else {
+        return true; // Unknown model name: fall back to active served model like standard local servers.
+    };
+    let is_standby = matches!(*shared.lifecycle.lock().unwrap(), ServerLifecycle::Standby);
+    let need_activate = target_id != active_id || (is_standby && shared.profiles.lock().unwrap().profiles.get(&target_id).is_some_and(|p| p.model_path.is_some()));
+    if !need_activate {
+        return true;
+    }
+    match activate_profile_locked(&target_id, 30_000, shared, cmd_tx) {
+        Ok(_) => true,
+        Err((status_code, err_type, msg)) => {
+            let status_line = match status_code {
+                404 => "404 Not Found",
+                409 => "409 Conflict",
+                500 => "500 Internal Server Error",
+                _ => "400 Bad Request",
+            };
+            write_json_response(
+                stream,
+                status_line,
+                &json!({"ok": false, "error": {"message": msg, "type": err_type}}),
+            );
+            false
+        }
+    }
+}
+
+fn compute_plan_json(req: &PlanReq, shared: &SharedServerState) -> Result<Value, String> {
+    let mem = crate::profiles::SystemMemoryInfo::probe();
+    let gib = (1u64 << 30) as f64;
+    let active_prof = shared.profiles.lock().unwrap().active().cloned();
+    let path_str = req
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            shared
+                .loaded_profile
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|p| p.model_path.as_ref())
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            active_prof
+                .as_ref()
+                .and_then(|p| p.model_path.as_ref())
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+
+    let (kind, experts_gib, dense_gib) = if let Some(ref p_str) = path_str {
+        let rep = crate::webui::inspect_checkpoint_report(std::path::Path::new(p_str))?;
+        let k = match rep["kind"].as_str() {
+            Some("native_dir") => crate::profiles::CheckpointKind::NativeDir,
+            Some("fitq") => crate::profiles::CheckpointKind::Fitq,
+            _ => crate::profiles::CheckpointKind::Gguf,
+        };
+        let exp = rep["experts_bytes"].as_u64().unwrap_or(8_869_000_000) as f64 / gib;
+        let den = rep["dense_vram_est_bytes"].as_u64().unwrap_or(1_180_000_000) as f64 / gib;
+        (k, exp, den)
+    } else {
+        (crate::profiles::CheckpointKind::Gguf, 8.869, 1.100)
+    };
+
+    let max_ctx = req
+        .max_ctx
+        .or_else(|| active_prof.as_ref().map(|p| p.max_ctx))
+        .unwrap_or(65_536);
+    let kv_mode = req
+        .kv_mode
+        .as_deref()
+        .and_then(crate::profiles::KvMode::parse_str)
+        .or_else(|| active_prof.as_ref().map(|p| p.kv_mode))
+        .unwrap_or(crate::profiles::KvMode::K8v4);
+    let expert_mode = req
+        .expert_mode
+        .as_deref()
+        .and_then(|s| crate::profiles::ExpertMode::parse_str(s, None))
+        .or_else(|| active_prof.as_ref().map(|p| p.expert_mode))
+        .unwrap_or(crate::profiles::ExpertMode::Auto);
+    let spec = req
+        .spec
+        .or_else(|| active_prof.as_ref().map(|p| p.spec))
+        .unwrap_or(true);
+    let lanes = req
+        .lanes
+        .or_else(|| active_prof.as_ref().map(|p| p.lanes))
+        .unwrap_or(1);
+    let _reserve_mib = req
+        .desktop_reserve_mib
+        .or_else(|| active_prof.as_ref().map(|p| p.desktop_reserve_mib))
+        .unwrap_or(1024);
+
+    let plan = crate::profiles::HardwarePlan::estimate_from_sizes(
+        kind,
+        experts_gib,
+        dense_gib,
+        max_ctx,
+        kv_mode,
+        expert_mode,
+        spec,
+        lanes,
+        &mem,
+        crate::profiles::K2V1_COMPILED,
+    );
+    Ok(json!({
+        "ok": true,
+        "system_mem": mem,
+        "plan": plan,
+        "k2v1_compiled": crate::profiles::K2V1_COMPILED,
+    }))
 }
 
 fn ensure_engine_ready_for_inference(stream: &mut TcpStream, shared: &SharedServerState) -> bool {
@@ -3419,20 +3904,58 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                 }
             }
 
+            let _switch_guard = shared.profile_switch_lock.lock().unwrap();
+            if !wait_for_in_flight_zero(&shared, 30_000) {
+                write_json_response(
+                    &mut stream,
+                    "409 Conflict",
+                    &json!({"ok": false, "error": {"message": "cannot load model while generation is in flight", "type": "engine_busy"}}),
+                );
+                return;
+            }
             let mut load_s = crate::settings::Settings::from_env();
-            if crate::settings::Settings::is_fitq_path(&gguf_path) {
-                load_s.fitq_path = Some(gguf_path);
+            let is_native = gguf_path.is_dir() || crate::webui::is_native_model_dir(&gguf_path);
+            if is_native {
+                load_s.model_dir = gguf_path.clone();
+                load_s.fitq_path = None;
+                load_s.gguf_path = None;
+                load_s.pool_budget = crate::settings::PoolBudget::Resident;
+            } else if crate::settings::Settings::is_fitq_path(&gguf_path) {
+                load_s.fitq_path = Some(gguf_path.clone());
                 load_s.gguf_path = None;
             } else {
                 load_s.fitq_path = None;
-                load_s.gguf_path = Some(gguf_path);
+                load_s.gguf_path = Some(gguf_path.clone());
             }
-            load_s.dflash2_dir = dflash2_dir;
+            load_s.dflash2_dir = dflash2_dir.clone();
             if let Some(ctx) = req.max_ctx {
-                load_s.max_ctx = ctx.clamp(2048, 262_144);
+                load_s.max_ctx = ctx.clamp(2048, 1_048_576);
             }
-            if let Some(kv) = req.kv_fmt.as_deref() {
-                load_s.kv_v_q4 = matches!(kv.trim(), "k8v4" | "v4");
+            let kv_mode = req
+                .kv_fmt
+                .as_deref()
+                .and_then(crate::profiles::KvMode::parse_str)
+                .unwrap_or(if load_s.kv_v_q4 {
+                    crate::profiles::KvMode::K8v4
+                } else {
+                    crate::profiles::KvMode::Fp8
+                });
+            if req.kv_fmt.is_some() {
+                load_s.kv_v_q4 = kv_mode.is_v_q4();
+            }
+            let expert_mode = req
+                .expert_mode
+                .as_deref()
+                .and_then(|s| crate::profiles::ExpertMode::parse_str(s, None))
+                .unwrap_or(if is_native {
+                    crate::profiles::ExpertMode::TideExact
+                } else {
+                    crate::profiles::ExpertMode::Auto
+                });
+            match expert_mode {
+                crate::profiles::ExpertMode::TideExact => load_s.rescue_policy = RescuePolicy::Exact,
+                crate::profiles::ExpertMode::TideThreshold(t) => load_s.rescue_policy = RescuePolicy::Threshold(t),
+                crate::profiles::ExpertMode::Auto | crate::profiles::ExpertMode::Resident => {}
             }
             if let Some(sp) = req.spec {
                 load_s.spec = sp;
@@ -3440,7 +3963,7 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             if let Some(l) = req.lanes {
                 load_s.lanes = l.max(1);
             }
-            if load_s.spec && load_s.drafter_kind == "dspark" {
+            if !is_native && load_s.spec && load_s.drafter_kind == "dspark" {
                 load_s.drafter_kind = "auto".into();
             }
             let extra = load_s.lanes.saturating_sub(1);
@@ -3450,8 +3973,8 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             let (tx, rx) = mpsc::channel();
             if cmd_tx
                 .send(EngineCommand::Load {
-                    settings: load_s,
-                    reasoning_effort: req.reasoning_effort,
+                    settings: load_s.clone(),
+                    reasoning_effort: req.reasoning_effort.clone(),
                     reply_tx: tx,
                 })
                 .is_err()
@@ -3461,6 +3984,22 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             }
             match rx.recv() {
                 Ok(Ok(info)) => {
+                    let active_id = shared.profiles.lock().unwrap().active_id.clone();
+                    let prof = crate::profiles::EngineProfile {
+                        id: active_id,
+                        label: "Custom".into(),
+                        description: String::new(),
+                        model_path: Some(gguf_path),
+                        dflash2_dir,
+                        max_ctx: load_s.max_ctx,
+                        kv_mode,
+                        expert_mode,
+                        spec: load_s.spec,
+                        reasoning_effort: req.reasoning_effort.unwrap_or_else(|| info.reasoning_effort.clone()),
+                        desktop_reserve_mib: 1024,
+                        lanes: load_s.lanes,
+                    };
+                    *shared.loaded_profile.lock().unwrap() = Some(prof);
                     write_json_response(&mut stream, "200 OK", &json!({ "ok": true, "state": "ready", "model_info": info }));
                 }
                 Ok(Err(msg)) => {
@@ -3534,27 +4073,126 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                 Err(e) => write_json_response(&mut stream, "400 Bad Request", &json!({ "ok": false, "error": { "message": e, "type": "invalid_request_error" } })),
             }
         }
+        ("GET", "/api/profiles") => {
+            let store = shared.profiles.lock().unwrap().clone();
+            let loaded_profile = shared.loaded_profile.lock().unwrap().clone();
+            let list: Vec<&crate::profiles::EngineProfile> = store.profiles.values().collect();
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "active_id": store.active_id,
+                    "profiles": list,
+                    "loaded_profile": loaded_profile,
+                }),
+            );
+        }
+        ("POST", "/api/profiles") => {
+            let prof: crate::profiles::EngineProfile = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            if prof.id.trim().is_empty() {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"ok": false, "error": {"message": "profile.id cannot be empty", "type": "invalid_request_error"}}),
+                );
+                return;
+            }
+            let id = prof.id.trim().to_string();
+            let mut saved_prof = prof;
+            saved_prof.id = id.clone();
+            let mut store = shared.profiles.lock().unwrap();
+            store.profiles.insert(id.clone(), saved_prof.clone());
+            match store.save(&shared.profiles_path) {
+                Ok(()) => write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({"ok": true, "profile": saved_prof, "active_id": store.active_id}),
+                ),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &json!({"ok": false, "error": {"message": e, "type": "server_error"}}),
+                ),
+            }
+        }
+        ("POST", "/api/profile/activate") => {
+            let req: ActivateProfileReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            match activate_profile_locked(req.profile.trim(), req.timeout_ms, &shared, &cmd_tx) {
+                Ok(v) => write_json_response(&mut stream, "200 OK", &v),
+                Err((status_code, err_type, msg)) => {
+                    let status_line = match status_code {
+                        404 => "404 Not Found",
+                        409 => "409 Conflict",
+                        500 => "500 Internal Server Error",
+                        _ => "400 Bad Request",
+                    };
+                    write_json_response(
+                        &mut stream,
+                        status_line,
+                        &json!({"ok": false, "error": {"message": msg, "type": err_type}}),
+                    );
+                }
+            }
+        }
+        ("POST", "/api/plan") => {
+            let req: PlanReq = match serde_json::from_slice(&body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_json_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({"ok": false, "error": {"message": e.to_string(), "type": "invalid_request_error"}}),
+                    );
+                    return;
+                }
+            };
+            match compute_plan_json(&req, &shared) {
+                Ok(v) => write_json_response(&mut stream, "200 OK", &v),
+                Err(e) => write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({"ok": false, "error": {"message": e, "type": "invalid_request_error"}}),
+                ),
+            }
+        }
         ("GET", "/health") => {
             let lc = shared.lifecycle.lock().unwrap().clone();
+            let active_profile = shared.profiles.lock().unwrap().active_id.clone();
             let (st, ready) = match lc {
                 ServerLifecycle::Ready { .. } => ("ok", true),
                 ServerLifecycle::Standby => ("standby", false),
                 ServerLifecycle::Loading { .. } => ("loading", false),
                 ServerLifecycle::Error(_) => ("error", false),
             };
-            write_json_response(&mut stream, "200 OK", &json!({"status": st, "ready": ready, "model": SERVED_MODEL_NAME}));
+            write_json_response(
+                &mut stream,
+                "200 OK",
+                &json!({"status": st, "ready": ready, "model": SERVED_MODEL_NAME, "active_profile": active_profile}),
+            );
         }
         ("GET", "/v1/models") => {
-            let resp = json!({
-                "object": "list",
-                "data": [{
-                    "id": SERVED_MODEL_NAME,
-                    "object": "model",
-                    "created": unix_secs(),
-                    "owned_by": "fulltide",
-                }]
-            });
-            write_json_response(&mut stream, "200 OK", &resp);
+            write_json_response(&mut stream, "200 OK", &v1_models_json(&shared));
         }
         ("GET", "/expert-map") => {
             write_html_response(&mut stream, crate::expert_map::PAGE);
@@ -3663,9 +4301,6 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             write_json_response(&mut stream, "500 Internal Server Error", &json!({"error": "engine unavailable"}));
         }
         ("POST", "/v1/chat/completions") => {
-            if !ensure_engine_ready_for_inference(&mut stream, &shared) {
-                return;
-            }
             // Dev: SMALLTIDE_CAPTURE_DIR keeps every chat request body (replaying a failing one).
             if let Some(dir) = std::env::var_os("SMALLTIDE_CAPTURE_DIR") {
                 let f = std::path::Path::new(&dir).join(format!("chat_{}.json", std::time::SystemTime::now()
@@ -3684,6 +4319,13 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                     return;
                 }
             };
+            if !maybe_switch_for_requested_model(&mut stream, req.model.as_deref(), &shared, &cmd_tx) {
+                return;
+            }
+            if !ensure_engine_ready_for_inference(&mut stream, &shared) {
+                return;
+            }
+            let _in_flight = InFlightGuard::enter(&shared);
             let rendered = std::str::from_utf8(&body)
                 .map_err(|e| e.to_string())
                 .and_then(chat_format::parse_json)
@@ -3995,9 +4637,6 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             }
         }
         ("POST", "/v1/completions") => {
-            if !ensure_engine_ready_for_inference(&mut stream, &shared) {
-                return;
-            }
             let req: CompletionReq = match serde_json::from_slice(&body) {
                 Ok(r) => r,
                 Err(e) => {
@@ -4009,6 +4648,13 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
                     return;
                 }
             };
+            if !maybe_switch_for_requested_model(&mut stream, req.model.as_deref(), &shared, &cmd_tx) {
+                return;
+            }
+            if !ensure_engine_ready_for_inference(&mut stream, &shared) {
+                return;
+            }
+            let _in_flight = InFlightGuard::enter(&shared);
             let prompt_text = match &req.prompt {
                 Value::String(s) => s.clone(),
                 Value::Array(arr) => arr
@@ -4486,5 +5132,191 @@ mod reasoning_tests {
         // When override=true, server default wins even if client sent "high".
         let (p_ov, _, _, _, _) = render_chat_request_with(&body_high, Some(&low), true, false).unwrap();
         assert!(p_ov.contains("Thinking effort level: 0.2"));
+    }
+}
+
+#[cfg(test)]
+mod profile_server_tests {
+    use super::*;
+    use crate::profiles::{EngineProfile, ExpertMode, KvMode, ProfileStore};
+
+    fn test_shared_state(dir: &std::path::Path, model_path: PathBuf) -> Arc<SharedServerState> {
+        let mut store = ProfileStore::builtin_defaults();
+        store.profiles.get_mut("daily").unwrap().model_path = Some(model_path.clone());
+        let mut night = store.profiles["daily"].clone();
+        night.id = "night".into();
+        night.label = "Night".into();
+        night.reasoning_effort = "high".into();
+        night.max_ctx = 32_768; // <= daily 49_152 for hot-swap metadata test
+        store.profiles.insert("night".into(), night);
+
+        let loaded_prof = store.profiles["daily"].clone();
+        let hw = crate::webui::HardwareInfo {
+            available: false,
+            device_name: "Test".into(),
+            device_arch: String::new(),
+            kernel_arch: String::new(),
+            total_vram_gib: 16.0,
+            free_vram_gib: 14.0,
+            system_mem: crate::profiles::SystemMemoryInfo {
+                total_ram_gib: 32.0,
+                avail_ram_gib: 24.0,
+                dxgi_usage_gib: Some(1.5),
+                dxgi_budget_gib: Some(13.8),
+                dxgi_dedicated_gib: Some(15.9),
+            },
+        };
+        let dummy_info = ModelInfo {
+            source: "gguf".into(),
+            gguf_path: Some(model_path.to_string_lossy().into_owned()),
+            checkpoint_path: Some(model_path.to_string_lossy().into_owned()),
+            active_profile: "daily".into(),
+            expert_mode: "auto".into(),
+            dflash2_dir: None,
+            max_ctx: 49_152,
+            kv_fmt: "k8v4".into(),
+            spec: true,
+            drafter: None,
+            lm_head: "Q4_K".into(),
+            experts_resident: 3072,
+            kv_vram_gib: 0.5,
+            vram_free_gib: Some(5.0),
+            vram_total_gib: Some(15.9),
+            load_secs: 1.0,
+            reasoning_effort: "medium".into(),
+            ablate_available: false,
+            ablate_enabled: false,
+            ablate_fitted_on: None,
+            ablate_scale: None,
+            ablate_n_steered: None,
+            ablate_path: None,
+            vision: false,
+            mmproj_path: None,
+        };
+        Arc::new(SharedServerState {
+            lifecycle: Mutex::new(ServerLifecycle::Ready { model_info: dummy_info }),
+            hardware: Mutex::new(hw),
+            reasoning_effort: RwLock::new(Some("medium".into())),
+            profiles: Mutex::new(store),
+            profiles_path: dir.join("profiles.json"),
+            loaded_profile: Mutex::new(Some(loaded_prof)),
+            in_flight: (Mutex::new(0), std::sync::Condvar::new()),
+            profile_switch_lock: Mutex::new(()),
+            host: "127.0.0.1".into(),
+            port: 8890,
+        })
+    }
+
+    #[test]
+    fn v1_models_lists_default_and_virtual_profile_ids() {
+        let dir = std::env::temp_dir().join("fulltide_srv_models_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = test_shared_state(&dir, dir.join("m.gguf"));
+        let v = v1_models_json(&sh);
+        let ids: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"inkling-2-mini"));
+        assert!(ids.contains(&"inkling-2-mini-daily"));
+        assert!(ids.contains(&"inkling-2-mini-night"));
+        assert!(ids.contains(&"inkling-2-mini-fast"));
+        assert!(ids.contains(&"inkling-2-mini-native"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activate_profile_hot_swaps_metadata_without_unload() {
+        let dir = std::env::temp_dir().join("fulltide_srv_hotswap_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = test_shared_state(&dir, dir.join("m.gguf"));
+        let (tx, rx) = mpsc::channel::<EngineCommand>();
+
+        let sh_w = sh.clone();
+        let worker = thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    EngineCommand::UpdateMetadata { profile_id, reasoning_effort, max_ctx, reply_tx } => {
+                        let mut info = match sh_w.lifecycle.lock().unwrap().clone() {
+                            ServerLifecycle::Ready { model_info } => model_info,
+                            _ => unreachable!(),
+                        };
+                        info.active_profile = profile_id;
+                        info.reasoning_effort = reasoning_effort;
+                        info.max_ctx = max_ctx;
+                        *sh_w.lifecycle.lock().unwrap() = ServerLifecycle::Ready { model_info: info.clone() };
+                        let _ = reply_tx.send(Ok(info));
+                    }
+                    EngineCommand::Load { .. } => panic!("must not reload on metadata-only hot swap"),
+                    _ => {}
+                }
+            }
+        });
+
+        let res = activate_profile_locked("night", 1000, &sh, &tx).unwrap();
+        assert_eq!(res["hot_swapped"], true);
+        assert_eq!(res["reloaded"], false);
+        assert_eq!(sh.profiles.lock().unwrap().active_id, "night");
+        assert_eq!(sh.reasoning_effort.read().unwrap().as_deref(), Some("high"));
+
+        drop(tx);
+        let _ = worker.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activate_profile_returns_409_when_in_flight_and_400_on_bad_path_without_unloading() {
+        let dir = std::env::temp_dir().join("fulltide_srv_guard_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_native = dir.join("native_ok");
+        std::fs::create_dir_all(&fake_native).unwrap();
+        std::fs::write(fake_native.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(fake_native.join("experts.stide"), b"stide").unwrap();
+        std::fs::write(fake_native.join("model-00001-of-00001.safetensors"), b"st").unwrap();
+
+        let sh = test_shared_state(&dir, dir.join("m.gguf"));
+        {
+            let mut store = sh.profiles.lock().unwrap();
+            store.profiles.insert(
+                "bad".into(),
+                EngineProfile {
+                    id: "bad".into(),
+                    label: "Bad".into(),
+                    description: String::new(),
+                    model_path: Some(dir.join("does_not_exist.gguf")),
+                    dflash2_dir: None,
+                    max_ctx: 65_536,
+                    kv_mode: KvMode::K8v4,
+                    expert_mode: ExpertMode::Auto,
+                    spec: false,
+                    reasoning_effort: "low".into(),
+                    desktop_reserve_mib: 1024,
+                    lanes: 1,
+                },
+            );
+            store.profiles.get_mut("native").unwrap().model_path = Some(fake_native);
+        }
+        let (tx, rx) = mpsc::channel::<EngineCommand>();
+
+        // 1. Bad path fails pre-flight (400) and keeps active engine Ready on "daily"
+        let err_bad = activate_profile_locked("bad", 500, &sh, &tx).unwrap_err();
+        assert_eq!(err_bad.0, 400);
+        assert!(matches!(*sh.lifecycle.lock().unwrap(), ServerLifecycle::Ready { .. }));
+        assert_eq!(sh.profiles.lock().unwrap().active_id, "daily");
+        assert!(rx.try_recv().is_err(), "Load command must not be sent on pre-flight failure");
+
+        // 2. Valid reload target returns 409 engine_busy when an inference stream is in flight
+        let _guard = InFlightGuard::enter(&sh);
+        let err_busy = activate_profile_locked("native", 0, &sh, &tx).unwrap_err();
+        assert_eq!(err_busy.0, 409);
+        assert_eq!(err_busy.1, "engine_busy");
+        assert!(rx.try_recv().is_err(), "Load command must not be sent while in_flight > 0");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
