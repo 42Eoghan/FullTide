@@ -574,6 +574,50 @@ mod tests {
         assert_eq!(v3[68], 1.0, "IQ3_S ib32=2 gidx2 must stay 0");
         assert_eq!(v3[96], 1.0, "IQ3_S ib32=3 gidx1 must stay 0");
         assert_eq!(v3[100], g256[0] as f32, "IQ3_S ib32=3 must read qh[3]");
+
+        // Q5_0 (type 6): 22 bytes / 32 elems = f16 d + u32 qh + 16B qs
+        // d = 0.5 (0x3800), qh = 0xFFFF_0005 (lo bits 0,2 set; all hi bits 16..31 set)
+        // qs all 0xA3 => lo nibble = 3, hi nibble = 10
+        // j=0,2: (3 | 16) - 16 = +3 -> 1.5; other j in 0..15: (3 | 0) - 16 = -13 -> -6.5
+        // j in 0..15 (+16): (10 | 16) - 16 = +10 -> 5.0
+        let mut q50 = vec![0u8; 22];
+        q50[0] = 0x00;
+        q50[1] = 0x38; // d = 0.5
+        q50[2..6].copy_from_slice(&0xFFFF_0005u32.to_le_bytes());
+        for b in &mut q50[6..22] {
+            *b = 0xA3;
+        }
+        let v5 = gguf_dequant::dequant(6, &q50, 32).unwrap();
+        assert_eq!(v5.len(), 32);
+        for j in 0..16 {
+            let expected_lo = if j == 0 || j == 2 { 1.5 } else { -6.5 };
+            assert_eq!(v5[j], expected_lo, "Q5_0 lo elem {j}");
+            assert_eq!(v5[j + 16], 5.0, "Q5_0 hi elem {}", j + 16);
+        }
+
+        // IQ1_M (type 29): 56 bytes / 256 elems = 32B qs + 16B qh + 8B scales (4x u16)
+        // Encode d = 1.0 (0x3C00): sc[0]>>12 = 0, sc[1]>>12 = 0, sc[2]>>12 = 0xC, sc[3]>>12 = 0x3.
+        // Set ib=0: dl1 scale=1 -> dl1 = 1.0*(2*1+1) = 3.0; dl2 scale=2 -> dl2 = 1.0*(2*2+1) = 5.0.
+        // So sc[0] low 6 bits = 1 | (2 << 3) = 0x11.
+        // qh[0] = 0x80 (l=0: hi3=0, delta=+0.125; l=1: hi3=0, delta=-0.125), qs[0]=0, qs[1]=0.
+        // qh[1] = 0x09 (l=2: hi3=1 -> gidx=256, delta=-0.125; l=3: hi3=0, delta=+0.125), qs[2]=0, qs[3]=0.
+        let mut iq1m = vec![0u8; 56];
+        iq1m[32] = 0x80; // qh[0]
+        iq1m[33] = 0x09; // qh[1]
+        iq1m[48..50].copy_from_slice(&0x0011u16.to_le_bytes()); // sc[0]
+        iq1m[50..52].copy_from_slice(&0x0000u16.to_le_bytes()); // sc[1]
+        iq1m[52..54].copy_from_slice(&0xC000u16.to_le_bytes()); // sc[2]
+        iq1m[54..56].copy_from_slice(&0x3000u16.to_le_bytes()); // sc[3]
+        let v1m = gguf_dequant::dequant(29, &iq1m, 256).unwrap();
+        assert_eq!(v1m.len(), 256);
+        let g0 = crate::gguf_iq_tables::IQ1S_GRID[0].to_le_bytes();
+        let g256 = crate::gguf_iq_tables::IQ1S_GRID[256].to_le_bytes();
+        for j in 0..8 {
+            assert_eq!(v1m[j], 3.0 * (g0[j] as i8 as f32 + 0.125), "IQ1_M l=0 elem {j}");
+            assert_eq!(v1m[8 + j], 3.0 * (g0[j] as i8 as f32 - 0.125), "IQ1_M l=1 elem {j}");
+            assert_eq!(v1m[16 + j], 5.0 * (g256[j] as i8 as f32 - 0.125), "IQ1_M l=2 elem {j}");
+            assert_eq!(v1m[24 + j], 5.0 * (g0[j] as i8 as f32 + 0.125), "IQ1_M l=3 elem {j}");
+        }
     }
 
     #[test]

@@ -3348,10 +3348,15 @@ fn run_vision_check(args: &[String]) {
     let rows: usize = arg("--rows").and_then(|v| v.parse().ok()).unwrap_or(3);
     let cols: usize = arg("--cols").and_then(|v| v.parse().ok()).unwrap_or(5);
     let model = std::path::PathBuf::from(arg("--model").unwrap_or_else(|| "models/Inkling-2-Mini".into()));
-    let hidden: usize = serde_json::from_slice::<serde_json::Value>(&std::fs::read(model.join("config.json")).expect("config.json"))
+    let is_fitq = model
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("fitq"));
+    let cfg_dir = if is_fitq { model.parent().unwrap_or(Path::new(".")) } else { model.as_path() };
+    let hidden: usize = serde_json::from_slice::<serde_json::Value>(&std::fs::read(cfg_dir.join("config.json")).unwrap_or_default())
         .ok()
         .and_then(|v| v["vision_config"]["text_hidden_size"].as_u64())
-        .expect("vision_config.text_hidden_size") as usize;
+        .unwrap_or(2304) as usize;
     let n = rows * cols * PER_TOKEN * PATCH_K;
     let patches: Vec<u16> = match arg("--patches") {
         Some(p) => std::fs::read(p).expect("patches").chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
@@ -3375,7 +3380,11 @@ fn run_vision_check(args: &[String]) {
     }
     let backend = HipBackend::new_auto().expect("init HipBackend");
     let s = backend.create_stream(smalltide_core::QueueKind::Compute).expect("stream");
-    let tower = VisionTower::open(&model.join("model-00001-of-00001.safetensors"), hidden).expect("vision tower");
+    let tower = if is_fitq {
+        VisionTower::open_fitq(&model, hidden).expect("fitq vision tower")
+    } else {
+        VisionTower::open(&model.join("model-00001-of-00001.safetensors"), hidden).expect("vision tower")
+    };
     let reps: usize = arg("--reps").and_then(|v| v.parse().ok()).unwrap_or(1);
     let mut out = Vec::new();
     for _ in 0..reps {

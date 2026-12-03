@@ -108,6 +108,17 @@ fn is_gguf_file(p: &Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
 }
 
+fn is_fitq_file(p: &Path) -> bool {
+    p.is_file()
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+}
+
+fn is_checkpoint_file(p: &Path) -> bool {
+    is_gguf_file(p) || is_fitq_file(p)
+}
+
 pub(crate) fn is_mmproj_file(p: &Path) -> bool {
     p.is_file()
         && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
@@ -237,14 +248,14 @@ pub fn list_fs(path_arg: Option<&str>) -> Result<Value, String> {
                         "size_bytes": df_size.unwrap_or(0),
                     }),
                 ));
-            } else if ft.is_file() && is_gguf_file(&p) {
+            } else if ft.is_file() && is_checkpoint_file(&p) {
                 let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
                 files.push((
                     name.to_ascii_lowercase(),
                     json!({
                         "name": name,
                         "path": p.to_string_lossy(),
-                        "kind": "gguf",
+                        "kind": if is_fitq_file(&p) { "fitq" } else { "gguf" },
                         "is_dflash2": false,
                         "size_bytes": sz,
                     }),
@@ -316,7 +327,7 @@ fn scan_dir_recursive(
         }
         if let Ok(ft) = entry.file_type() {
             if ft.is_file()
-                && is_gguf_file(&p)
+                && is_checkpoint_file(&p)
                 && !smalltide_io::gguf_ablate::is_refusal_direction_file(&p)
                 && !is_mmproj_file(&p)
             {
@@ -388,9 +399,160 @@ fn estimate_kv_vram_bytes(max_ctx: usize, kv_v_q4: bool, lanes: usize) -> usize 
     pages * single_page_bytes + lanes.max(1) * 4 * 1024 * 1024
 }
 
-/// Local GGUF header inspector adapter (reads metadata + tensor headers only, <20ms, zero VRAM).
-/// Coordinator may keep this or swap to `smalltide_io::gguf_inspect::inspect_gguf_header`.
+fn build_presets_and_rec(dense_vram_est_bytes: u64, experts_bytes: u64) -> (Value, Vec<Value>, Value) {
+    let dflash2_est_bytes: u64 = 395 * 1024 * 1024;
+    let card_16gb_usable: u64 = (15.5 * 1024.0 * 1024.0 * 1024.0) as u64;
+
+    let preset_specs = [
+        ("128K k8v4 + DFlash2", 131_072usize, "k8v4", true),
+        ("96K k8v4 + DFlash2", 98_304usize, "k8v4", true),
+        ("64K k8v4 + DFlash2", 65_536usize, "k8v4", true),
+        ("48K k8v4 + DFlash2", 49_152usize, "k8v4", true),
+        ("32K k8v4 + DFlash2", 32_768usize, "k8v4", true),
+        ("64K fp8 Plain T=1", 65_536usize, "fp8", false),
+    ];
+
+    let mut presets = Vec::with_capacity(preset_specs.len());
+    let mut ctx_map = serde_json::Map::new();
+    let gib = (1u64 << 30) as f64;
+    for (label, ctx, kv_fmt, spec) in preset_specs {
+        let kv_b = estimate_kv_vram_bytes(ctx, kv_fmt == "k8v4", 4) as u64;
+        let df_b = if spec { dflash2_est_bytes } else { 0 };
+        let total = dense_vram_est_bytes + experts_bytes + kv_b + df_b;
+        let fits = total <= card_16gb_usable;
+        let headroom = (16.0 * gib - total as f64) / gib;
+        ctx_map.insert(label.to_string(), json!(total));
+        presets.push(json!({
+            "label": label,
+            "max_ctx": ctx,
+            "kv_fmt": kv_fmt,
+            "spec": spec,
+            "kv_vram_est_bytes": kv_b,
+            "dflash2_est_bytes": df_b,
+            "total_vram_est_bytes": total,
+            "total_vram_est_gib": (total as f64 / gib * 100.0).round() / 100.0,
+            "fits_16gb": fits,
+            "headroom_gib": (headroom * 100.0).round() / 100.0,
+        }));
+    }
+
+    let base_gib = (dense_vram_est_bytes + experts_bytes) as f64 / gib;
+    let rec = if base_gib <= 9.5 {
+        json!({
+            "label": "128K k8v4 + DFlash2",
+            "max_ctx": 131_072usize,
+            "kv_fmt": "k8v4",
+            "spec": true,
+            "reason": "Compact expert footprint fits 128K k8v4 + DFlash 2 with generous headroom on 16 GB cards (RX 9060 XT / RX 9070 XT)."
+        })
+    } else if base_gib <= 11.4 {
+        json!({
+            "label": "64K k8v4 + DFlash2",
+            "max_ctx": 65_536usize,
+            "kv_fmt": "k8v4",
+            "spec": true,
+            "reason": "Recommended balanced 16 GB preset for higher-precision weights (~3.5 GiB headroom; 128K k8v4 also fits on headless GPUs)."
+        })
+    } else {
+        json!({
+            "label": "32K k8v4 + DFlash2",
+            "max_ctx": 32_768usize,
+            "kv_fmt": "k8v4",
+            "spec": true,
+            "reason": "Larger expert footprint — 32K k8v4 + DFlash 2 keeps KV compact to avoid WDDM spill on 16 GB."
+        })
+    };
+    (Value::Object(ctx_map), presets, rec)
+}
+
+fn inspect_fitq_header_report(path: &Path) -> Result<Value, String> {
+    use smalltide_io::fitq::{FitqFile, FitqKind};
+    let fitq = FitqFile::open(path).map_err(|e| format!("failed to open FITQ: {e}"))?;
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+    let mut experts_bytes: u64 = 0;
+    let mut n_gu = 0usize;
+    let mut n_dn = 0usize;
+    let mut codes = BTreeMap::<String, usize>::new();
+    let mut has_vision = false;
+
+    for (name, rec) in &fitq.tensors {
+        if rec.role == "experts" {
+            experts_bytes += rec.total_bytes();
+            if name.ends_with(".gate_up") {
+                n_gu += 1;
+            } else if name.ends_with(".down") {
+                n_dn += 1;
+            }
+            if let Some(c) = rec.code {
+                *codes.entry(c.name().to_string()).or_insert(0) += 1;
+            }
+        } else if name.starts_with("model.visual.") {
+            has_vision = true;
+        }
+    }
+    let has_token_embd = fitq.tensors.contains_key("model.llm.embed.weight");
+    let lm_head_type = match fitq.tensors.get("model.llm.unembed.weight") {
+        Some(r) => match &r.kind {
+            FitqKind::Plain8 => "FITQ_PLAIN8",
+            FitqKind::Packed => r.code.map(|c| c.name()).unwrap_or("FITQ_PACKED"),
+            FitqKind::Exact { dtype } => dtype.as_str(),
+            _ => "other",
+        },
+        None => "none",
+    };
+    let has_lm_head = lm_head_type != "none";
+    let mut unsupported_reasons = Vec::new();
+    if !has_token_embd {
+        unsupported_reasons.push("missing 'model.llm.embed.weight'".into());
+    }
+    if !has_lm_head {
+        unsupported_reasons.push("missing 'model.llm.unembed.weight'".into());
+    }
+    if n_gu < 24 * 128 || n_dn < 24 * 128 {
+        unsupported_reasons.push(format!("expected 3072 experts, found gu={n_gu}, down={n_dn}"));
+    }
+    let supported = unsupported_reasons.is_empty();
+    let unsupported_reason = if supported { None } else { Some(unsupported_reasons.join("; ")) };
+
+    let dense_vram_est_bytes: u64 = (1180 + 232) * 1024 * 1024;
+    let (ctx_map, presets, rec) = build_presets_and_rec(dense_vram_est_bytes, experts_bytes);
+    let code_labels: Vec<String> = codes.into_iter().map(|(k, v)| format!("{k}({v})")).collect();
+    let ablate_gguf = smalltide_io::gguf_ablate::find_matching_ablation_gguf(path, None)
+        .map(|p| p.to_string_lossy().into_owned());
+
+    Ok(json!({
+        "ok": true,
+        "file_name": file_name,
+        "file_size_bytes": fitq.file_len,
+        "tensor_count": fitq.tensors.len(),
+        "arch": "inkling2_fitq",
+        "supported": supported,
+        "unsupported_reason": unsupported_reason,
+        "unsupported_types": Vec::<String>::new(),
+        "w13_types": code_labels,
+        "w2_types": ["FITQ_A8"],
+        "has_lm_head": has_lm_head,
+        "lm_head_type": lm_head_type,
+        "experts_bytes": experts_bytes,
+        "dense_vram_est_bytes": dense_vram_est_bytes,
+        "total_vram_est_bytes_at_ctx": ctx_map,
+        "presets": presets,
+        "recommended_preset": rec,
+        "ablate_gguf": ablate_gguf,
+        "mmproj_gguf": Value::Null,
+        "has_vision": has_vision,
+    }))
+}
+
+/// Local GGUF/FITQ header inspector adapter (reads metadata + tensor headers only, <30ms, zero VRAM).
 pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
+    if is_fitq_file(path) {
+        return inspect_fitq_header_report(path);
+    }
     if !path.is_file() {
         return Err(format!("GGUF file not found: '{}'", path.display()));
     }
@@ -485,68 +647,7 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
     };
     let scratch_est: u64 = 220 * 1024 * 1024;
     let dense_vram_est_bytes = dense_base + scratch_est;
-    let dflash2_est_bytes: u64 = 395 * 1024 * 1024;
-    let card_16gb_usable: u64 = (15.5 * 1024.0 * 1024.0 * 1024.0) as u64;
-
-    let preset_specs = [
-        ("128K k8v4 + DFlash2", 131_072usize, "k8v4", true),
-        ("96K k8v4 + DFlash2", 98_304usize, "k8v4", true),
-        ("64K k8v4 + DFlash2", 65_536usize, "k8v4", true),
-        ("48K k8v4 + DFlash2", 49_152usize, "k8v4", true),
-        ("32K k8v4 + DFlash2", 32_768usize, "k8v4", true),
-        ("64K fp8 Plain T=1", 65_536usize, "fp8", false),
-    ];
-
-    let mut presets = Vec::with_capacity(preset_specs.len());
-    let mut ctx_map = serde_json::Map::new();
-    let gib = (1u64 << 30) as f64;
-    for (label, ctx, kv_fmt, spec) in preset_specs {
-        let kv_b = estimate_kv_vram_bytes(ctx, kv_fmt == "k8v4", 4) as u64;
-        let df_b = if spec { dflash2_est_bytes } else { 0 };
-        let total = dense_vram_est_bytes + experts_bytes + kv_b + df_b;
-        let fits = total <= card_16gb_usable;
-        let headroom = (16.0 * gib - total as f64) / gib;
-        ctx_map.insert(label.to_string(), json!(total));
-        presets.push(json!({
-            "label": label,
-            "max_ctx": ctx,
-            "kv_fmt": kv_fmt,
-            "spec": spec,
-            "kv_vram_est_bytes": kv_b,
-            "dflash2_est_bytes": df_b,
-            "total_vram_est_bytes": total,
-            "total_vram_est_gib": (total as f64 / gib * 100.0).round() / 100.0,
-            "fits_16gb": fits,
-            "headroom_gib": (headroom * 100.0).round() / 100.0,
-        }));
-    }
-
-    let base_gib = (dense_vram_est_bytes + experts_bytes) as f64 / gib;
-    let rec = if base_gib <= 9.0 {
-        json!({
-            "label": "128K k8v4 + DFlash2",
-            "max_ctx": 131_072usize,
-            "kv_fmt": "k8v4",
-            "spec": true,
-            "reason": "Compact expert footprint (~8.5 GiB base) fits 128K k8v4 + DFlash 2 with generous headroom on 16 GB cards (RX 9060 XT / RX 9070 XT)."
-        })
-    } else if base_gib <= 11.4 {
-        json!({
-            "label": "64K k8v4 + DFlash2",
-            "max_ctx": 65_536usize,
-            "kv_fmt": "k8v4",
-            "spec": true,
-            "reason": "Recommended balanced 16 GB preset for higher-precision IQ3_S weights (~3.5 GiB headroom; 128K k8v4 also fits on headless GPUs)."
-        })
-    } else {
-        json!({
-            "label": "32K k8v4 + DFlash2",
-            "max_ctx": 32_768usize,
-            "kv_fmt": "k8v4",
-            "spec": true,
-            "reason": "Larger expert footprint — 32K k8v4 + DFlash 2 keeps KV compact to avoid WDDM spill on 16 GB."
-        })
-    };
+    let (ctx_map, presets, rec) = build_presets_and_rec(dense_vram_est_bytes, experts_bytes);
 
     let w13_types: Vec<&str> = w13_types_set.values().copied().collect();
     let w2_types: Vec<&str> = w2_types_set.values().copied().collect();
@@ -569,7 +670,7 @@ pub fn inspect_gguf_header_report(path: &Path) -> Result<Value, String> {
         "lm_head_type": lm_head_type,
         "experts_bytes": experts_bytes,
         "dense_vram_est_bytes": dense_vram_est_bytes,
-        "total_vram_est_bytes_at_ctx": Value::Object(ctx_map),
+        "total_vram_est_bytes_at_ctx": ctx_map,
         "presets": presets,
         "recommended_preset": rec,
         "ablate_gguf": ablate_gguf,
@@ -627,7 +728,11 @@ pub fn save_dotenv_file(req: &SaveConfigReq) -> Result<PathBuf, String> {
 
     let mut out = String::new();
     out.push_str("# FullTide configuration (generated by Web UI)\n");
-    out.push_str(&format!("SMALLTIDE_GGUF={gguf}\n"));
+    if crate::settings::Settings::is_fitq_path(Path::new(&gguf)) {
+        out.push_str(&format!("SMALLTIDE_FITQ={gguf}\n"));
+    } else {
+        out.push_str(&format!("SMALLTIDE_GGUF={gguf}\n"));
+    }
     if let Some(df) = req.dflash2_dir.as_deref().map(sanitize_env_val).filter(|s| !s.is_empty()) {
         out.push_str(&format!("SMALLTIDE_DFLASH2_DIR={df}\n"));
     }
@@ -714,6 +819,30 @@ mod tests {
         super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut dflash);
         assert_eq!(ggufs.len(), 1);
         assert_eq!(ggufs[0].1["name"], "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_includes_fitq_and_ignores_fitq_part() {
+        use std::collections::HashSet;
+        let base = std::env::temp_dir().join("fulltide_webui_fitq_test");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fq = base.join("Inkling-2-Mini-FITQ-2.89bpw.fitq");
+        let part = base.join("Inkling-2-Mini-FITQ-2.89bpw.fitq.part");
+        std::fs::write(&fq, b"fitq").unwrap();
+        std::fs::write(&part, b"partial").unwrap();
+
+        assert!(super::is_fitq_file(&fq));
+        assert!(!super::is_fitq_file(&part));
+
+        let mut seen = HashSet::new();
+        let mut ggufs = Vec::new();
+        let mut dflash = Vec::new();
+        super::scan_dir_recursive(&base, 0, 2, &mut seen, &mut ggufs, &mut dflash);
+        assert_eq!(ggufs.len(), 1);
+        assert_eq!(ggufs[0].1["name"], "Inkling-2-Mini-FITQ-2.89bpw.fitq");
 
         let _ = std::fs::remove_dir_all(&base);
     }

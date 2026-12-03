@@ -54,6 +54,7 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/core_ops.hip");
     println!("cargo:rerun-if-changed=kernels/moe_ops.hip");
     println!("cargo:rerun-if-changed=kernels/gguf_moe_ops.hip");
+    println!("cargo:rerun-if-changed=kernels/fitq_moe_ops.hip");
     println!("cargo:rerun-if-changed=kernels/gguf_moe_prefill_wmma.hip");
     println!("cargo:rerun-if-changed=kernels/gguf_iq_tables.hip");
     println!("cargo:rerun-if-changed=kernels/gguf_q4k_ops.hip");

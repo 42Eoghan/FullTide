@@ -9,7 +9,7 @@ use crate::ffi::{
     HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST,
     HIP_MEMCPY_HOST_TO_DEVICE, HIP_STREAM_CAPTURE_MODE_GLOBAL, HIP_STREAM_NON_BLOCKING,
 };
-use smalltide_core::backend::{AttnPrepParams, FlashDecodeParams, FusedMixParams, GemvSegment, GroupedMoeParams, MoeDispatchParams, PrefillAttnParams};
+use smalltide_core::backend::{AttnPrepParams, FitqA8Layout, FlashDecodeParams, FusedMixParams, GemvSegment, GroupedMoeParams, MoeDispatchParams, PrefillAttnParams};
 use smalltide_core::{
     ComputeBackend, DType, DeviceBuf, DeviceInfo, Event, Graph, PinnedBuf, QueueKind, Result,
     SmallTideError, Stream,
@@ -146,6 +146,125 @@ impl HipBackend {
     fn ctrl_args(&self, hidden: usize, eps: f32) -> CtrlMultiC {
         let z = [ptr::null_mut(); 4];
         CtrlMultiC { out: z, cur: z, msg: z, gain: z, forget: z, norm_w: z, norm_out: z, hidden: hidden as u32, eps }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_fitq_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        vram_pool: DeviceBuf,
+        w13_descs: DeviceBuf,
+        w13_sign_in: DeviceBuf,
+        w2_descs: DeviceBuf,
+        w2_sign_in: DeviceBuf,
+        work: DeviceBuf,
+        pairs: DeviceBuf,
+        route: DeviceBuf,
+        a8_scratch: DeviceBuf,
+        rows: usize,
+        n_work: usize,
+        w13_rot_in: usize,
+        w2_rot_in: usize,
+        hidden: usize,
+        inter: usize,
+        use_wmma: bool,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 || n_work == 0 {
+            return Ok(());
+        }
+        let lay = FitqA8Layout::new(rows, hidden, inter, 8);
+        let p_base = self.dev_ptr(a8_scratch)? as usize;
+        let mut p_ain = (p_base + lay.a_in_off) as *mut c_void;
+        let mut p_amin = (p_base + lay.amax_in_off) as *mut c_void;
+        let mut p_sumin = (p_base + lay.suma_in_off) as *mut c_void;
+        let mut p_adn = (p_base + lay.a_down_off) as *mut c_void;
+        let mut p_amdn = (p_base + lay.amax_down_off) as *mut c_void;
+        let mut p_sumdn = (p_base + lay.suma_down_off) as *mut c_void;
+
+        let (mut p_x, mut p_sin13) = (self.dev_ptr(x)?, self.dev_ptr(w13_sign_in)?);
+        let (mut k_h, mut r_in13) = (hidden as u32, w13_rot_in as u32);
+        let mut q_args = [
+            p(&mut p_ain), p(&mut p_amin), p(&mut p_sumin),
+            p(&mut p_x), p(&mut p_sin13), p(&mut k_h), p(&mut r_in13),
+        ];
+        self.launch(
+            self.kernels.fitq_rin_quant_i8_rows,
+            (rows as u32, 1, 1),
+            288,
+            &mut q_args,
+            stream,
+            "launch(fitq_rin_quant_i8_rows)",
+        )?;
+
+        let k_grouped = if use_wmma {
+            self.kernels.fitq_moe_grouped_wmma_iu8
+        } else {
+            self.kernels.fitq_moe_grouped_scalar
+        };
+        let k_name_w13 = if use_wmma { "launch(fitq_moe_w13_wmma_iu8)" } else { "launch(fitq_moe_w13_scalar)" };
+        let k_name_w2  = if use_wmma { "launch(fitq_moe_w2_wmma_iu8)" } else { "launch(fitq_moe_w2_scalar)" };
+
+        let (mut p_mid, mut p_pool, mut p_d13, mut p_wk, mut p_pr) = (
+            self.dev_ptr(mid)?,
+            self.dev_ptr(vram_pool)?,
+            self.dev_ptr(w13_descs)?,
+            self.dev_ptr(work)?,
+            self.dev_ptr(pairs)?,
+        );
+        let (mut ps13, mut n13) = (3u32, (2 * inter) as u32);
+        let mut g13_args = [
+            p(&mut p_mid), p(&mut p_ain), p(&mut p_amin), p(&mut p_sumin),
+            p(&mut p_pool), p(&mut p_d13), p(&mut p_wk), p(&mut p_pr),
+            p(&mut ps13), p(&mut n13), p(&mut k_h),
+        ];
+        self.launch(
+            k_grouped,
+            (n13.div_ceil(128), n_work as u32, 1),
+            128,
+            &mut g13_args,
+            stream,
+            k_name_w13,
+        )?;
+
+        let (mut p_sin2, mut p_rt, mut id_mode1, mut i_dim, mut r_in2) = (
+            self.dev_ptr(w2_sign_in)?,
+            self.dev_ptr(route)?,
+            1u32,
+            inter as u32,
+            w2_rot_in as u32,
+        );
+        let mut sw_args = [
+            p(&mut p_adn), p(&mut p_amdn), p(&mut p_sumdn),
+            p(&mut p_mid), p(&mut p_sin2), p(&mut p_rt),
+            p(&mut id_mode1), p(&mut i_dim), p(&mut r_in2),
+        ];
+        self.launch(
+            self.kernels.fitq_swiglu_rin_quant_i8,
+            ((rows * 8) as u32, 1, 1),
+            288,
+            &mut sw_args,
+            stream,
+            "launch(fitq_swiglu_rin_quant_i8)",
+        )?;
+
+        let (mut p_tmp, mut p_d2, mut ps2) =
+            (self.dev_ptr(tmp)?, self.dev_ptr(w2_descs)?, 0u32);
+        let mut g2_args = [
+            p(&mut p_tmp), p(&mut p_adn), p(&mut p_amdn), p(&mut p_sumdn),
+            p(&mut p_pool), p(&mut p_d2), p(&mut p_wk), p(&mut p_pr),
+            p(&mut ps2), p(&mut k_h), p(&mut i_dim),
+        ];
+        self.launch(
+            k_grouped,
+            (k_h.div_ceil(128), n_work as u32, 1),
+            128,
+            &mut g2_args,
+            stream,
+            k_name_w2,
+        )
     }
 
     /// Whether new device allocations are zeroed (committed) immediately. On during model load
@@ -457,7 +576,7 @@ impl HipBackend {
         macro_rules! names {
             ($($field:ident),*) => {{ $( if f == k.$field { return stringify!($field); } )* "unknown" }};
         }
-        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, ablate_proj_rows_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn, gguf_moe_w13_decode_iq1s, gguf_moe_w13_decode_iq2xxs, gguf_moe_w13_decode_iq2xs, gguf_moe_w13_decode_iq2s, gguf_moe_w13_decode_iq3xxs, gguf_moe_w13_decode_iq3s, gguf_moe_w2_decode_mxfp4, gguf_moe_w2_decode_nvfp4, gguf_moe_w2_decode_q20, gguf_moe_w2_decode_iq4nl, gguf_moe_post_decode, gguf_moe_w13_grouped, gguf_moe_w2_grouped, gemv_q4_k_f32, gemv_q4_k_rows_f32, gguf_moe_group_rows_m64, gguf_moe_w13_wmma_m64_iq1s, gguf_moe_w13_wmma_m64_iq2xxs, gguf_moe_w13_wmma_m64_iq2xs, gguf_moe_w13_wmma_m64_iq2s, gguf_moe_w13_wmma_m64_iq3xxs, gguf_moe_w13_wmma_m64_iq3s, gguf_moe_w2_wmma_m64_mxfp4, gguf_moe_w2_wmma_m64_nvfp4, gguf_moe_w2_wmma_m64_q20, gguf_moe_w2_wmma_m64_iq4nl, gemv_fp8_swz, gemv_multi_swz, gemv_multi_rows_swz, gemv_multi_wmma_swz, gemv_multi_wmma_m32_swz, gemv_multi_wmma_m64_swz, gemm_fp8_rows_wmma_small_swz, gemm_fp8_rows_wmma_swz, gemm_fp8_rows_wmma_x16_swz, gemm_fp8_rows_wmma_x16_m32_swz, gemm_fp8_rows_wmma_x16_m64_swz, gemv_fp8_rows_swz)
+        names!(noop, rmsnorm_f32, gemv_fp8_e4m3_f32, gemv_nvfp4_f32, gemv_mxfp8_f32, moe_w13_swiglu_indirect, moe_w2_accum_indirect, router_topk8_f32, sconv_k4_decode_f32, kv_store_fp8_decode, flash_decode_fp8_split, flash_decode_fp8_reduce, head_l2_clip_f32, value_norm_no_gamma_f32, gate_attn_sigmoid_mul_f32, attn_res_mix_f32, gemv_f32, rel_table_f32, loop_control_prep_f32, loop_control_apply_f32, vec_add_f32, vec_scale_f32, vec_copy_f32, zero_f32, rescue_write_route, rescue_apply_patch, rescue_wait_and_patch, final_logit_softcap_f32, ablate_proj_rows_f32, argmax_partial_f32, gemm_fp8_e4m3_batched_f32, gemm_f32_rows, attn_res_mix_rows_f32, head_l2_clip_rows_f32, sconv_k4_rows_f32, kv_store_fp8_rows, attn_prefill_fp8, router_topk8_rows, loop_control_prep_rows_f32, moe_w13_grouped, moe_w2_grouped, moe_reduce_rows, moe_w13_decode, moe_w2_decode, moe_post_decode, moe_w13_decode3, moe_w2_decode3, gemv_multi, attn_prep_decode, fused_mix_decode, moe_w13_rows, moe_w13_grouped_wmma, moe_w2_grouped_wmma, moe_w13_grouped_wmma2, moe_w2_grouped_wmma2, moe_w13_grouped_wmma_m64, moe_w2_grouped_wmma_m64, f32_to_f16, attn_prefill_wmma, gemm_fp8_rows_wmma, gemm_fp8_rows_wmma_x16, gemm_fp8_rows_wmma_x16_m32, gemm_fp8_rows_wmma_x16_m64, gemm_fp8_rows_wmma_small, gemv_fp8_rows, sconv_rewind, argmax_rows, moe_group_rows, moe_post_rows, gemv_fp8_rows2, moe_group_rows2, gemv_multi_rows, gemv_multi_wmma, gemv_multi_wmma_m32, gemv_multi_wmma_m64, attn_prep_rows, moe_post_sconv_rows, mix_rows, ctrl_prep_multi, ctrl_apply_norm_multi, moe_group_rows3, dspark_mix_rms, dspark_head_norm_rope, dspark_ctx_store, dspark_attn, silu_mul, dspark_z, dspark_cell, dspark_logits_argmax, dspark_argmax_final, dspark_argmax_final_margin, argmax_rows_part, argmax_rows_reduce, attn_prefill_wmma_split, attn_prefill_wmma_reduce, attn_prefill_wmma_vt, kv_v_tiles_f16, dspark_quant_fold_fp8, dspark_logits_argmax_fp8, dspark_rnn_step, dspark_ctx_store_fp8, dspark_attn_fp8_split, dspark_attn_reduce, dspark_embed_prep, add_rmsnorm_rows, dspark_qk_norm_rope, moe_w2_rows, dflash2_attn_fp8_split, dflash2_conv_prepare, dflash2_conv_finish_add_rmsnorm, topk16_rows_part, topk16_rows_reduce, vit_gemm_bf16, vit_epilogue, vit_ln, vit_rope, vit_attn, gguf_moe_w13_decode_iq1s, gguf_moe_w13_decode_iq2xxs, gguf_moe_w13_decode_iq2xs, gguf_moe_w13_decode_iq2s, gguf_moe_w13_decode_iq3xxs, gguf_moe_w13_decode_iq3s, gguf_moe_w13_decode_iq1m, gguf_moe_w2_decode_mxfp4, gguf_moe_w2_decode_nvfp4, gguf_moe_w2_decode_q20, gguf_moe_w2_decode_iq4nl, gguf_moe_w2_decode_q50, gguf_moe_post_decode, gguf_moe_w13_grouped, gguf_moe_w2_grouped, gemv_q4_k_f32, gemv_q4_k_rows_f32, gguf_moe_group_rows_m64, gguf_moe_w13_wmma_m64_iq1s, gguf_moe_w13_wmma_m64_iq2xxs, gguf_moe_w13_wmma_m64_iq2xs, gguf_moe_w13_wmma_m64_iq2s, gguf_moe_w13_wmma_m64_iq3xxs, gguf_moe_w13_wmma_m64_iq3s, gguf_moe_w13_wmma_m64_iq1m, gguf_moe_w2_wmma_m64_mxfp4, gguf_moe_w2_wmma_m64_nvfp4, gguf_moe_w2_wmma_m64_q20, gguf_moe_w2_wmma_m64_iq4nl, gguf_moe_w2_wmma_m64_q50, gemv_fp8_swz, gemv_multi_swz, gemv_multi_rows_swz, gemv_multi_wmma_swz, gemv_multi_wmma_m32_swz, gemv_multi_wmma_m64_swz, gemm_fp8_rows_wmma_small_swz, gemm_fp8_rows_wmma_swz, gemm_fp8_rows_wmma_x16_swz, gemm_fp8_rows_wmma_x16_m32_swz, gemm_fp8_rows_wmma_x16_m64_swz, gemv_fp8_rows_swz)
     }
 
     /// Enables/disables per-kernel GPU timing (adds 2 timing events per launch).
@@ -3140,6 +3259,7 @@ impl ComputeBackend for HipBackend {
             22 => (self.kernels.gguf_moe_w13_decode_iq2s, "launch(gguf_moe_w13_decode_iq2s)"),
             18 => (self.kernels.gguf_moe_w13_decode_iq3xxs, "launch(gguf_moe_w13_decode_iq3xxs)"),
             21 => (self.kernels.gguf_moe_w13_decode_iq3s, "launch(gguf_moe_w13_decode_iq3s)"),
+            29 => (self.kernels.gguf_moe_w13_decode_iq1m, "launch(gguf_moe_w13_decode_iq1m)"),
             other => {
                 return Err(SmallTideError::Backend {
                     backend: "hip",
@@ -3179,6 +3299,7 @@ impl ComputeBackend for HipBackend {
             40 => (self.kernels.gguf_moe_w2_decode_nvfp4, "launch(gguf_moe_w2_decode_nvfp4)"),
             42 => (self.kernels.gguf_moe_w2_decode_q20, "launch(gguf_moe_w2_decode_q20)"),
             20 => (self.kernels.gguf_moe_w2_decode_iq4nl, "launch(gguf_moe_w2_decode_iq4nl)"),
+            6 => (self.kernels.gguf_moe_w2_decode_q50, "launch(gguf_moe_w2_decode_q50)"),
             other => {
                 return Err(SmallTideError::Backend {
                     backend: "hip",
@@ -3409,6 +3530,7 @@ impl ComputeBackend for HipBackend {
             22 => (self.kernels.gguf_moe_w13_wmma_m64_iq2s, "launch(gguf_moe_w13_wmma_m64_iq2s)"),
             18 => (self.kernels.gguf_moe_w13_wmma_m64_iq3xxs, "gguf_moe_w13_wmma_m64_iq3xxs"),
             21 => (self.kernels.gguf_moe_w13_wmma_m64_iq3s, "gguf_moe_w13_wmma_m64_iq3s"),
+            29 => (self.kernels.gguf_moe_w13_wmma_m64_iq1m, "launch(gguf_moe_w13_wmma_m64_iq1m)"),
             other => {
                 return Err(SmallTideError::Backend {
                     backend: "hip",
@@ -3444,6 +3566,7 @@ impl ComputeBackend for HipBackend {
             40 => (self.kernels.gguf_moe_w2_wmma_m64_nvfp4, "launch(gguf_moe_w2_wmma_m64_nvfp4)"),
             42 => (self.kernels.gguf_moe_w2_wmma_m64_q20, "launch(gguf_moe_w2_wmma_m64_q20)"),
             20 => (self.kernels.gguf_moe_w2_wmma_m64_iq4nl, "gguf_moe_w2_wmma_m64_iq4nl"),
+            6 => (self.kernels.gguf_moe_w2_wmma_m64_q50, "launch(gguf_moe_w2_wmma_m64_q50)"),
             other => {
                 return Err(SmallTideError::Backend {
                     backend: "hip",
@@ -3527,6 +3650,210 @@ impl ComputeBackend for HipBackend {
             hidden,
             inter,
             stream,
+        )
+    }
+
+    fn fitq_moe_decode_experts(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        vram_pool: DeviceBuf,
+        w13_descs: DeviceBuf,
+        w13_sign_in: DeviceBuf,
+        w2_descs: DeviceBuf,
+        w2_sign_in: DeviceBuf,
+        topk_ids: DeviceBuf,
+        a8_scratch: DeviceBuf,
+        w13_rot_in: usize,
+        w2_rot_in: usize,
+        hidden: usize,
+        inter: usize,
+        top_k: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        let lay = FitqA8Layout::new(1, hidden, inter, top_k);
+        let p_base = self.dev_ptr(a8_scratch)? as usize;
+        let mut p_ain = (p_base + lay.a_in_off) as *mut c_void;
+        let mut p_amin = (p_base + lay.amax_in_off) as *mut c_void;
+        let mut p_sumin = (p_base + lay.suma_in_off) as *mut c_void;
+        let mut p_adn = (p_base + lay.a_down_off) as *mut c_void;
+        let mut p_amdn = (p_base + lay.amax_down_off) as *mut c_void;
+        let mut p_sumdn = (p_base + lay.suma_down_off) as *mut c_void;
+
+        let (mut p_x, mut p_sin13) = (self.dev_ptr(x)?, self.dev_ptr(w13_sign_in)?);
+        let (mut k_h, mut r_in13) = (hidden as u32, w13_rot_in as u32);
+        let mut q_args = [
+            p(&mut p_ain), p(&mut p_amin), p(&mut p_sumin),
+            p(&mut p_x), p(&mut p_sin13), p(&mut k_h), p(&mut r_in13),
+        ];
+        self.launch(self.kernels.fitq_rin_quant_i8_rows, (1, 1, 1), 288, &mut q_args, stream, "launch(fitq_rin_quant_i8_rows)")?;
+
+        let (mut p_mid, mut p_pool, mut p_d13, mut p_ids) = (
+            self.dev_ptr(mid)?, self.dev_ptr(vram_pool)?, self.dev_ptr(w13_descs)?, self.dev_ptr(topk_ids)?,
+        );
+        let (mut ps13, mut n13) = (3u32, (2 * inter) as u32);
+        let mut g13_args = [
+            p(&mut p_mid), p(&mut p_ain), p(&mut p_amin), p(&mut p_sumin),
+            p(&mut p_pool), p(&mut p_d13), p(&mut p_ids),
+            p(&mut ps13), p(&mut n13), p(&mut k_h),
+        ];
+        self.launch(
+            self.kernels.fitq_moe_decode_gemv,
+            (n13.div_ceil(128), top_k as u32, 1),
+            128,
+            &mut g13_args,
+            stream,
+            "launch(fitq_moe_decode_gemv_w13)",
+        )?;
+
+        let (mut p_sin2, mut id_mode0, mut i_dim, mut r_in2) =
+            (self.dev_ptr(w2_sign_in)?, 0u32, inter as u32, w2_rot_in as u32);
+        let mut sw_args = [
+            p(&mut p_adn), p(&mut p_amdn), p(&mut p_sumdn),
+            p(&mut p_mid), p(&mut p_sin2), p(&mut p_ids),
+            p(&mut id_mode0), p(&mut i_dim), p(&mut r_in2),
+        ];
+        self.launch(
+            self.kernels.fitq_swiglu_rin_quant_i8,
+            (top_k as u32, 1, 1),
+            288,
+            &mut sw_args,
+            stream,
+            "launch(fitq_swiglu_rin_quant_i8)",
+        )?;
+
+        let (mut p_tmp, mut p_d2, mut ps2) =
+            (self.dev_ptr(tmp)?, self.dev_ptr(w2_descs)?, 0u32);
+        let mut g2_args = [
+            p(&mut p_tmp), p(&mut p_adn), p(&mut p_amdn), p(&mut p_sumdn),
+            p(&mut p_pool), p(&mut p_d2), p(&mut p_ids),
+            p(&mut ps2), p(&mut k_h), p(&mut i_dim),
+        ];
+        self.launch(
+            self.kernels.fitq_moe_decode_gemv,
+            (k_h.div_ceil(128), top_k as u32, 1),
+            128,
+            &mut g2_args,
+            stream,
+            "launch(fitq_moe_decode_gemv_w2)",
+        )
+    }
+
+    fn fitq_moe_grouped(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        vram_pool: DeviceBuf,
+        w13_descs: DeviceBuf,
+        w13_sign_in: DeviceBuf,
+        w2_descs: DeviceBuf,
+        w2_sign_in: DeviceBuf,
+        work: DeviceBuf,
+        pairs: DeviceBuf,
+        route: DeviceBuf,
+        a8_scratch: DeviceBuf,
+        rows: usize,
+        n_work: usize,
+        w13_rot_in: usize,
+        w2_rot_in: usize,
+        hidden: usize,
+        inter: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.launch_fitq_grouped(
+            mid, tmp, x, vram_pool, w13_descs, w13_sign_in, w2_descs, w2_sign_in,
+            work, pairs, route, a8_scratch, rows, n_work, w13_rot_in, w2_rot_in,
+            hidden, inter, false, stream,
+        )
+    }
+
+    fn fitq_moe_grouped_wmma(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        vram_pool: DeviceBuf,
+        w13_descs: DeviceBuf,
+        w13_sign_in: DeviceBuf,
+        w2_descs: DeviceBuf,
+        w2_sign_in: DeviceBuf,
+        work: DeviceBuf,
+        pairs: DeviceBuf,
+        route: DeviceBuf,
+        a8_scratch: DeviceBuf,
+        rows: usize,
+        n_work: usize,
+        w13_rot_in: usize,
+        w2_rot_in: usize,
+        hidden: usize,
+        inter: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        self.launch_fitq_grouped(
+            mid, tmp, x, vram_pool, w13_descs, w13_sign_in, w2_descs, w2_sign_in,
+            work, pairs, route, a8_scratch, rows, n_work, w13_rot_in, w2_rot_in,
+            hidden, inter, true, stream,
+        )
+    }
+
+    fn fitq_moe_grouped_wmma_gpu_plan(
+        &self,
+        mid: DeviceBuf,
+        tmp: DeviceBuf,
+        x: DeviceBuf,
+        route: DeviceBuf,
+        desc: DeviceBuf,
+        vram_pool: DeviceBuf,
+        w13_descs: DeviceBuf,
+        w13_sign_in: DeviceBuf,
+        w2_descs: DeviceBuf,
+        w2_sign_in: DeviceBuf,
+        a8_scratch: DeviceBuf,
+        rows: usize,
+        w13_rot_in: usize,
+        w2_rot_in: usize,
+        hidden: usize,
+        inter: usize,
+        stream: Stream,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if rows > 1024 {
+            return Err(SmallTideError::Backend {
+                backend: "hip",
+                message: format!("fitq_moe_grouped_wmma_gpu_plan: rows={rows} > 1024"),
+            });
+        }
+        let np_total = rows * 8;
+        let max_work = if np_total <= 128 {
+            np_total
+        } else {
+            128 + (np_total - 128) / 64
+        };
+        let work_buf = desc.slice(0, max_work * 16);
+        let pairs_buf = desc.slice(4096, desc.size_bytes - 4096);
+        let (mut p_w, mut p_pr, mut p_rt) = (
+            self.dev_ptr(work_buf)?,
+            self.dev_ptr(pairs_buf)?,
+            self.dev_ptr(route)?,
+        );
+        let (mut nr, mut mw) = (rows as u32, max_work as u32);
+        let mut gargs = [p(&mut p_w), p(&mut p_pr), p(&mut p_rt), p(&mut nr), p(&mut mw)];
+        self.launch(
+            self.kernels.gguf_moe_group_rows_m64,
+            (1, 1, 1),
+            256,
+            &mut gargs,
+            stream,
+            "launch(gguf_moe_group_rows_m64)",
+        )?;
+        self.launch_fitq_grouped(
+            mid, tmp, x, vram_pool, w13_descs, w13_sign_in, w2_descs, w2_sign_in,
+            work_buf, pairs_buf, route, a8_scratch, rows, max_work, w13_rot_in, w2_rot_in,
+            hidden, inter, true, stream,
         )
     }
 
@@ -4222,6 +4549,356 @@ mod swz_tests {
 
         b.free_device(dv0).unwrap();
         b.free_device(dv1).unwrap();
+        b.destroy_stream(s).unwrap();
+    }
+
+    #[test]
+    fn test_fitq_iu8_wmma_exact() {
+        use super::p;
+        let b = HipBackend::new_auto().unwrap();
+        let s = b.create_stream(smalltide_core::backend::QueueKind::Compute).unwrap();
+
+        let mut rng = 0x1234_5678u32;
+        let mut next_u32 = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        let mut a_u8 = vec![0u8; 256];
+        let mut b_i8 = vec![0i8; 256];
+        for i in 0..256 {
+            a_u8[i] = (next_u32() & 0xFF) as u8;
+            b_i8[i] = (((next_u32() % 255) as i32) - 127) as i8;
+        }
+
+        let da = b.alloc_device(256).unwrap();
+        let db = b.alloc_device(256).unwrap();
+        let dc = b.alloc_device(256 * 4).unwrap();
+        let pa = b.alloc_pinned(256).unwrap();
+        let pb = b.alloc_pinned(256).unwrap();
+        unsafe {
+            b.pinned_as_mut_slice(pa).unwrap().copy_from_slice(&a_u8);
+            let b_bytes: &[u8] = std::slice::from_raw_parts(b_i8.as_ptr() as *const u8, 256);
+            b.pinned_as_mut_slice(pb).unwrap().copy_from_slice(b_bytes);
+        }
+        b.memcpy_h2d_async(da, 0, pa, 0, 256, s).unwrap();
+        b.memcpy_h2d_async(db, 0, pb, 0, 256, s).unwrap();
+
+        let (mut pc, mut paa, mut pbb) = (
+            b.dev_ptr(dc).unwrap(),
+            b.dev_ptr(da).unwrap(),
+            b.dev_ptr(db).unwrap(),
+        );
+        let mut args = [p(&mut pc), p(&mut paa), p(&mut pbb)];
+        b.launch(
+            b.kernels.fitq_test_iu8_wmma_unit,
+            (1, 1, 1),
+            32,
+            &mut args,
+            s,
+            "launch(fitq_test_iu8_wmma_unit)",
+        )
+        .unwrap();
+
+        let mut c_bytes = vec![0u8; 256 * 4];
+        b.memcpy_d2h_sync(&mut c_bytes, dc, 0, s).unwrap();
+        let got: Vec<i32> = c_bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        for row in 0..16 {
+            for col in 0..16 {
+                let mut expected = 0i32;
+                for k in 0..16 {
+                    expected += (a_u8[row * 16 + k] as i32) * (b_i8[col * 16 + k] as i32);
+                }
+                assert_eq!(
+                    got[row * 16 + col],
+                    expected,
+                    "iu8 wmma mismatch at ({row},{col})"
+                );
+            }
+        }
+
+        b.free_pinned(pa).unwrap();
+        b.free_pinned(pb).unwrap();
+        b.free_device(da).unwrap();
+        b.free_device(db).unwrap();
+        b.free_device(dc).unwrap();
+        b.destroy_stream(s).unwrap();
+    }
+
+    #[test]
+    fn test_fitq_moe_all_7_codes_decode_and_grouped() {
+        use smalltide_core::backend::{FitqA8Layout, FitqExpertDesc};
+        use smalltide_io::fitq::{decode_tile, f16_to_f32, fwht_inplace_f64, FitqCode};
+
+        let b = HipBackend::new_auto().unwrap();
+        let s = b.create_stream(smalltide_core::backend::QueueKind::Compute).unwrap();
+
+        let hidden = 256usize;
+        let inter = 128usize;
+        let n_exp = 8usize;
+        let codes = [
+            FitqCode::T2,
+            FitqCode::T2p5,
+            FitqCode::T3,
+            FitqCode::T3p5,
+            FitqCode::T4,
+            FitqCode::T5,
+            FitqCode::T6,
+            FitqCode::T3,
+        ];
+
+        let mut rng = 0xDEAD_BEEFu32;
+        let mut next_u32 = || -> u32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        // Build synthetic 100% valid FITQ expert pool + CPU reference matrices
+        let mut pool_bytes = Vec::<u8>::new();
+        let push_aligned = |pool: &mut Vec<u8>, bytes: &[u8]| -> u64 {
+            while pool.len() % 64 != 0 {
+                pool.push(0);
+            }
+            let off = pool.len() as u64;
+            pool.extend_from_slice(bytes);
+            off
+        };
+
+        let w13_sign_in_u32: Vec<u32> = (0..hidden / 32).map(|_| next_u32()).collect();
+        let mut w2_sign_in_u32 = Vec::<u32>::with_capacity(n_exp * (inter / 32));
+        for _ in 0..n_exp * (inter / 32) {
+            w2_sign_in_u32.push(next_u32());
+        }
+
+        struct RefMat {
+            code: FitqCode,
+            unit: f32,
+            s_row: Vec<u16>,
+            out_signs: Vec<u32>,
+            q: Vec<u8>, // [n_rows, k_cols]
+        }
+
+        let mut build_mat = |code: FitqCode, n_rows: usize, k_cols: usize| -> (FitqExpertDesc, RefMat) {
+            let sp = code.spec();
+            let tiles_n = n_rows / 16;
+            let tiles_k = k_cols / 16;
+            let mut stream_u32 = Vec::with_capacity(tiles_n * tiles_k * sp.w);
+            let mut q_mat = vec![0u8; n_rows * k_cols];
+            let mut q_tile = [0u8; 256];
+            for ti in 0..tiles_n {
+                for tj in 0..tiles_k {
+                    let start = stream_u32.len();
+                    for _ in 0..sp.w {
+                        stream_u32.push(next_u32());
+                    }
+                    decode_tile(code, &stream_u32[start..], &mut q_tile);
+                    for lr in 0..16 {
+                        for lc in 0..16 {
+                            q_mat[(ti * 16 + lr) * k_cols + tj * 16 + lc] = q_tile[lr * 16 + lc];
+                        }
+                    }
+                }
+            }
+            let stream_bytes: Vec<u8> = stream_u32.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let s_row_u16: Vec<u16> = (0..n_rows).map(|i| 0x2400 + ((i as u16) % 7) * 0x0100).collect();
+            let s_row_bytes: Vec<u8> = s_row_u16.iter().flat_map(|h| h.to_le_bytes()).collect();
+            let out_signs_u32: Vec<u32> = (0..n_rows / 32).map(|_| next_u32()).collect();
+            let out_signs_bytes: Vec<u8> = out_signs_u32.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let unit = 0.02f32 + (code as u8 as f32) * 0.01f32;
+
+            let streams_off = push_aligned(&mut pool_bytes, &stream_bytes);
+            let s_row_off = push_aligned(&mut pool_bytes, &s_row_bytes);
+            let out_signs_off = push_aligned(&mut pool_bytes, &out_signs_bytes);
+            let rot_in_log2 = if k_cols == hidden { 8u32 } else { 7u32 };
+            let desc = FitqExpertDesc {
+                streams_off,
+                s_row_off,
+                out_signs_off,
+                unit,
+                code_and_rot: (code as u32) | (rot_in_log2 << 8) | (7u32 << 16),
+            };
+            (desc, RefMat { code, unit, s_row: s_row_u16, out_signs: out_signs_u32, q: q_mat })
+        };
+
+        let mut w13_descs = Vec::new();
+        let mut w13_refs = Vec::new();
+        let mut w2_descs = Vec::new();
+        let mut w2_refs = Vec::new();
+        for &c in &codes {
+            let (d13, r13) = build_mat(c, 2 * inter, hidden);
+            let (d2, r2) = build_mat(c, hidden, inter);
+            w13_descs.push(d13);
+            w13_refs.push(r13);
+            w2_descs.push(d2);
+            w2_refs.push(r2);
+        }
+
+        let upload_bytes = |bytes: &[u8]| -> DeviceBuf {
+            let db = b.alloc_device(bytes.len()).unwrap();
+            let pb = b.alloc_pinned(bytes.len()).unwrap();
+            unsafe { b.pinned_as_mut_slice(pb).unwrap().copy_from_slice(bytes); }
+            b.memcpy_h2d_async(db, 0, pb, 0, bytes.len(), s).unwrap();
+            b.sync_stream(s).unwrap();
+            b.free_pinned(pb).unwrap();
+            db
+        };
+
+        let d_pool = upload_bytes(&pool_bytes);
+        let d_w13_descs = upload_bytes(unsafe {
+            std::slice::from_raw_parts(w13_descs.as_ptr() as *const u8, w13_descs.len() * std::mem::size_of::<FitqExpertDesc>())
+        });
+        let d_w2_descs = upload_bytes(unsafe {
+            std::slice::from_raw_parts(w2_descs.as_ptr() as *const u8, w2_descs.len() * std::mem::size_of::<FitqExpertDesc>())
+        });
+        let d_sin13 = upload_bytes(&w13_sign_in_u32.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let d_sin2 = upload_bytes(&w2_sign_in_u32.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+
+        let cpu_a8_expert_forward = |x: &[f32], exp: usize| -> Vec<f32> {
+            let sign_bit_f32 = |bits: &[u32], idx: usize| -> f32 {
+                if ((bits[idx >> 5] >> (idx & 31)) & 1) != 0 { -1.0 } else { 1.0 }
+            };
+            let fwht_f32 = |v: &mut [f32], block: usize| {
+                let scale = 1.0f32 / (block as f32).sqrt();
+                for chunk in v.chunks_exact_mut(block) {
+                    let mut h = 1usize;
+                    while h < block {
+                        for i in (0..block).step_by(h * 2) {
+                            for j in i..i + h {
+                                let a = chunk[j];
+                                let b = chunk[j + h];
+                                chunk[j] = a + b;
+                                chunk[j + h] = a - b;
+                            }
+                        }
+                        h *= 2;
+                    }
+                    for x in chunk.iter_mut() {
+                        *x *= scale;
+                    }
+                }
+            };
+            let matmul_a8 = |x_in: &[f32], sign_in: &[u32], rot_in: usize, rmat: &RefMat, n: usize, k: usize| -> Vec<f32> {
+                let mut x_rot: Vec<f32> = (0..k).map(|c| x_in[c] * sign_bit_f32(sign_in, c)).collect();
+                fwht_f32(&mut x_rot, rot_in);
+                let mut amax = 1e-8f32;
+                for &v in &x_rot {
+                    amax = amax.max(v.abs());
+                }
+                let inv_sc = 127.0f32 / amax;
+                let a_i8: Vec<i32> = x_rot.iter().map(|&v| (v * inv_sc).round_ties_even().clamp(-127.0, 127.0) as i32).collect();
+                let sum_a: i32 = a_i8.iter().sum();
+                let c256 = rmat.code.spec().centre256 as f64;
+                let mut y_t = vec![0.0f64; n];
+                for r in 0..n {
+                    let mut acc = 0i32;
+                    for c in 0..k {
+                        acc += a_i8[c] * (rmat.q[r * k + c] as i32);
+                    }
+                    let sr = f16_to_f32(rmat.s_row[r]) as f64;
+                    let sc = (amax as f64 / 127.0) * (rmat.unit as f64) * sr / 256.0;
+                    y_t[r] = ((acc as f64) * 256.0 - c256 * (sum_a as f64)) * sc;
+                }
+                fwht_inplace_f64(&mut y_t, 128);
+                (0..n).map(|r| (y_t[r] as f32) * sign_bit_f32(&rmat.out_signs, r)).collect()
+            };
+
+            let w13_out = matmul_a8(x, &w13_sign_in_u32, hidden, &w13_refs[exp], 2 * inter, hidden);
+            let mut h_mid = vec![0.0f32; inter];
+            for i in 0..inter {
+                let g = w13_out[i];
+                let u = w13_out[inter + i];
+                let sg = 4.0f32 * (g / 4.0f32).tanh() * (1.0f32 / (1.0f32 + (-g).exp()));
+                let su = 25.0f32 * (u / 25.0f32).tanh();
+                h_mid[i] = sg * su;
+            }
+            let sin2_slice = &w2_sign_in_u32[exp * (inter / 32)..(exp + 1) * (inter / 32)];
+            matmul_a8(&h_mid, sin2_slice, inter, &w2_refs[exp], hidden, inter)
+        };
+
+        // Test T=1 decode + T=20 grouped scalar & WMMA iu8
+        let rows = 20usize;
+        let x_all = gen_f32_vec(rows * hidden, 777);
+        let d_x = upload_f32(&b, &x_all, s);
+        let d_mid = b.alloc_device(rows * 8 * 2 * inter * 4).unwrap();
+        let d_tmp = b.alloc_device(rows * 8 * hidden * 4).unwrap();
+        let d_a8 = b.alloc_device(FitqA8Layout::new(rows, hidden, inter, 8).total_bytes).unwrap();
+        let d_desc = b.alloc_device(128 * 1024).unwrap();
+
+        let topk: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        let d_topk = upload_bytes(&topk.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        b.fitq_moe_decode_experts(
+            d_mid, d_tmp, d_x, d_pool, d_w13_descs, d_sin13, d_w2_descs, d_sin2,
+            d_topk, d_a8, hidden, inter, hidden, inter, 8, s,
+        ).unwrap();
+        let got_dec = download_f32(&b, d_tmp, 8 * hidden, s);
+        for k in 0..8 {
+            let ref_k = cpu_a8_expert_forward(&x_all[..hidden], k);
+            let err = max_abs_diff(&got_dec[k * hidden..(k + 1) * hidden], &ref_k);
+            assert!(err <= 1e-4, "FITQ decode expert {k} ({:?}) err={err}", codes[k]);
+        }
+
+        // Route rows 0..20 to all 8 experts (20 pairs per expert -> tests M=16 + tail=4!)
+        let mut route_u32 = vec![0u32; rows * 16];
+        for r in 0..rows {
+            for k in 0..8 {
+                route_u32[r * 16 + k] = k as u32;
+                route_u32[r * 16 + 8 + k] = (0.125f32).to_bits();
+            }
+        }
+        let d_route = upload_bytes(&route_u32.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+
+        // WMMA GPU-plan
+        b.fitq_moe_grouped_wmma_gpu_plan(
+            d_mid, d_tmp, d_x, d_route, d_desc, d_pool, d_w13_descs, d_sin13,
+            d_w2_descs, d_sin2, d_a8, rows, hidden, inter, hidden, inter, s,
+        ).unwrap();
+        let got_wmma = download_f32(&b, d_tmp, rows * 8 * hidden, s);
+
+        // Host-planned scalar
+        let mut work = Vec::<u32>::new();
+        let mut pairs = Vec::<u32>::new();
+        for e in 0..8u32 {
+            work.extend_from_slice(&[e, pairs.len() as u32, rows as u32, 0]);
+            for r in 0..rows {
+                pairs.push((r * 8 + e as usize) as u32);
+            }
+        }
+        let d_work = upload_bytes(&work.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        let d_pairs = upload_bytes(&pairs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+        b.fitq_moe_grouped(
+            d_mid, d_tmp, d_x, d_pool, d_w13_descs, d_sin13, d_w2_descs, d_sin2,
+            d_work, d_pairs, d_route, d_a8, rows, 8, hidden, inter, hidden, inter, s,
+        ).unwrap();
+        let got_scalar = download_f32(&b, d_tmp, rows * 8 * hidden, s);
+
+        for r in 0..rows {
+            for k in 0..8 {
+                let ref_rk = cpu_a8_expert_forward(&x_all[r * hidden..(r + 1) * hidden], k);
+                let base = (r * 8 + k) * hidden;
+                let e_w = max_abs_diff(&got_wmma[base..base + hidden], &ref_rk);
+                let e_s = max_abs_diff(&got_scalar[base..base + hidden], &ref_rk);
+                let e_ws = max_abs_diff(&got_wmma[base..base + hidden], &got_scalar[base..base + hidden]);
+                assert!(e_w <= 1e-4, "FITQ WMMA r={r} k={k} ({:?}) err={e_w}", codes[k]);
+                assert!(e_s <= 1e-4, "FITQ scalar r={r} k={k} ({:?}) err={e_s}", codes[k]);
+                assert!(e_ws <= 1e-5, "FITQ WMMA vs scalar r={r} k={k} ({:?}) err={e_ws}", codes[k]);
+                if r == 0 {
+                    let e_ds = max_abs_diff(&got_dec[k * hidden..(k + 1) * hidden], &got_scalar[base..base + hidden]);
+                    assert!(e_ds <= 1e-5, "FITQ decode vs scalar k={k} ({:?}) err={e_ds}", codes[k]);
+                }
+            }
+        }
+
+        for buf in [d_pool, d_w13_descs, d_w2_descs, d_sin13, d_sin2, d_x, d_mid, d_tmp, d_a8, d_desc, d_topk, d_route, d_work, d_pairs] {
+            b.free_device(buf).unwrap();
+        }
         b.destroy_stream(s).unwrap();
     }
 }

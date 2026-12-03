@@ -12,8 +12,8 @@ pub const BLOCK_LAYOUTS: &[(u32, u64, u64)] = &[
     (9, 40, 32),   // Q8_1
     (2, 18, 32),   // Q4_0
     (3, 20, 32),   // Q4_1
-    (6, 20, 32),   // Q5_0
-    (7, 22, 32),   // Q5_1
+    (6, 22, 32),   // Q5_0
+    (7, 24, 32),   // Q5_1
     (10, 84, 256), // Q2_K
     (11, 110, 256),// Q3_K
     (12, 144, 256),// Q4_K
@@ -27,6 +27,7 @@ pub const BLOCK_LAYOUTS: &[(u32, u64, u64)] = &[
     (21, 110, 256),// IQ3_S
     (22, 82, 256), // IQ2_S
     (23, 136, 256),// IQ4_XS
+    (29, 56, 256), // IQ1_M
     (39, 136, 256),// MXFP4 (fork Unsloth)
     (40, 144, 256),// NVFP4 (fork Unsloth)
     (42, 72, 256), // Q2_0 (fork Unsloth)
@@ -108,6 +109,7 @@ pub fn dequant_block_into(ggml_type: u32, src: &[u8], out: &mut Vec<f32>) {
 pub fn dequant(ggml_type: u32, data: &[u8], ne: usize) -> Result<Vec<f32>, String> {
     let out = match ggml_type {
         0 | 1 | 30 | 8 | 2 => dequant_simple(ggml_type, data, ne)?,
+        6 => dequant_q5_0(data, ne)?,
         12 => dequant_q4_k(data, ne)?,
         13 => dequant_q5_k(data, ne)?,
         14 => dequant_q6_k(data, ne)?,
@@ -119,6 +121,7 @@ pub fn dequant(ggml_type: u32, data: &[u8], ne: usize) -> Result<Vec<f32>, Strin
         20 => dequant_iq4_nl(data, ne)?,
         21 => dequant_iq3_s(data, ne)?,
         23 => dequant_iq4_xs(data, ne)?,
+        29 => dequant_iq1_m(data, ne)?,
         39 => dequant_mxfp4(data, ne)?,
         40 => dequant_nvfp4(data, ne)?,
         42 => dequant_q2_0(data, ne)?,
@@ -180,6 +183,29 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
             (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
         )
     }
+}
+
+/// Q5_0 (type 6): 22 bytes / 32 elems = f16 d + u32 qh (5th bit) + 16B qs (32 x 4-bit nibbles).
+/// y[j]      = d * (((qs[j] & 0xF) | (((qh >> j) & 1) << 4)) as i32 - 16)
+/// y[j + 16] = d * (((qs[j] >> 4)  | (((qh >> (j + 16)) & 1) << 4)) as i32 - 16)
+fn dequant_q5_0(data: &[u8], ne: usize) -> Result<Vec<f32>, String> {
+    let mut y = Vec::with_capacity(ne);
+    for blk in data.chunks_exact(22) {
+        let d = rd_f16(blk, 0);
+        let qh = rd_u32(blk, 2);
+        let qs = &blk[6..22];
+        for j in 0..16 {
+            let xh0 = ((qh >> j) & 1) << 4;
+            let q0 = ((qs[j] & 0x0F) as u32 | xh0) as i32 - 16;
+            y.push(d * q0 as f32);
+        }
+        for j in 0..16 {
+            let xh1 = ((qh >> (j + 16)) & 1) << 4;
+            let q1 = ((qs[j] >> 4) as u32 | xh1) as i32 - 16;
+            y.push(d * q1 as f32);
+        }
+    }
+    Ok(y)
 }
 
 fn dequant_q4_k(data: &[u8], ne: usize) -> Result<Vec<f32>, String> {
@@ -400,6 +426,56 @@ fn dequant_iq1_s(data: &[u8], ne: usize) -> Result<Vec<f32>, String> {
                 let g = grid8_i8(&IQ1S_GRID, gidx);
                 for j in 0..8 {
                     y.push(dl * (g[j] + delta));
+                }
+            }
+        }
+    }
+    Ok(y)
+}
+
+/// IQ1_M (type 29): 56 bytes / 256 elems = 32B qs + 16B qh + 8B scales (4x u16).
+/// Super-scale f16 `d` is packed into the top 4 bits of each u16 in `scales[0..4]`.
+fn dequant_iq1_m(data: &[u8], ne: usize) -> Result<Vec<f32>, String> {
+    const IQ1M_DELTA: f32 = 0.125;
+    let mut y = Vec::with_capacity(ne);
+    for blk in data.chunks_exact(56) {
+        let qs = &blk[0..32];
+        let qh = &blk[32..48];
+        let sc = [
+            rd_u16(blk, 48),
+            rd_u16(blk, 50),
+            rd_u16(blk, 52),
+            rd_u16(blk, 54),
+        ];
+        let d_bits = (sc[0] >> 12)
+            | ((sc[1] >> 8) & 0x00f0)
+            | ((sc[2] >> 4) & 0x0f00)
+            | (sc[3] & 0xf000);
+        let d = f16_to_f32(d_bits);
+        for ib in 0..QK_K / 32 {
+            let s16 = sc[ib / 2];
+            let sh = 6 * (ib % 2);
+            let dl1 = d * (2.0 * (((s16 >> sh) & 7) as f32) + 1.0);
+            let dl2 = d * (2.0 * (((s16 >> (sh + 3)) & 7) as f32) + 1.0);
+            let qh0 = qh[2 * ib];
+            let qh1 = qh[2 * ib + 1];
+            let idxs = [
+                qs[4 * ib] as usize | (((qh0 as usize) << 8) & 0x700),
+                qs[4 * ib + 1] as usize | (((qh0 as usize) << 4) & 0x700),
+                qs[4 * ib + 2] as usize | (((qh1 as usize) << 8) & 0x700),
+                qs[4 * ib + 3] as usize | (((qh1 as usize) << 4) & 0x700),
+            ];
+            let deltas = [
+                if qh0 & 0x08 != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+                if qh0 & 0x80 != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+                if qh1 & 0x08 != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+                if qh1 & 0x80 != 0 { -IQ1M_DELTA } else { IQ1M_DELTA },
+            ];
+            for l in 0..4 {
+                let dl = if l < 2 { dl1 } else { dl2 };
+                let g = grid8_i8(&IQ1S_GRID, idxs[l]);
+                for j in 0..8 {
+                    y.push(dl * (g[j] + deltas[l]));
                 }
             }
         }

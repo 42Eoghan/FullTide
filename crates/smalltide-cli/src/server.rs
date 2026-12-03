@@ -919,7 +919,7 @@ pub fn run_serve(args: &[String]) {
 
     let has_model = s.has_startup_model();
     let initial_loaded = if has_model && !open_ui {
-        let src_disp = s.gguf_path.as_ref().unwrap_or(&s.model_dir);
+        let src_disp = s.active_fitq_path().or(s.gguf_path.as_ref()).unwrap_or(&s.model_dir);
         println!("Loading tokenizer, dense weights, and expert pools from {} ...", src_disp.display());
         let t0 = Instant::now();
         match crate::settings::try_build_engine(&s, s.lanes) {
@@ -932,7 +932,9 @@ pub fn run_serve(args: &[String]) {
         }
     } else {
         if !has_model {
-            if let Some(gp) = &s.gguf_path {
+            if let Some(fp) = s.active_fitq_path() {
+                println!("[standby] configured SMALLTIDE_FITQ not found: '{}'; starting Web UI in standby mode", fp.display());
+            } else if let Some(gp) = &s.gguf_path {
                 println!("[standby] configured SMALLTIDE_GGUF not found: '{}'; starting Web UI in standby mode", gp.display());
             } else {
                 println!("[standby] no .env / model found; starting Web UI in standby mode on http://127.0.0.1:{port}/");
@@ -1472,6 +1474,7 @@ fn init_loaded_worker_state(
         mxfp8_slots,
         lm_head_fmt,
         is_gguf,
+        fitq_path,
     } = loaded;
     let tok = Arc::new(tok);
     let n_lanes = engine.num_lanes();
@@ -1484,7 +1487,10 @@ fn init_loaded_worker_state(
     let mmproj_used: Option<std::path::PathBuf> = if is_gguf { find_mmproj(s) } else { None };
     let vision: Option<smalltide_model_inkling2::vision::VisionTower> = vision_enabled()
         .then(|| {
-            if is_gguf {
+            if let Some(fp) = fitq_path.as_ref() {
+                println!("[vision] embedded FITQ vision: {}", fp.display());
+                smalltide_model_inkling2::vision::VisionTower::open_fitq(fp, engine.cfg.hidden_size)
+            } else if is_gguf {
                 // GGUF: the llama.cpp vision projector bundled with the checkpoint
                 // (`SMALLTIDE_MMPROJ`, else `mmproj-*.gguf` next to the GGUF)
                 let Some(p) = mmproj_used.as_ref() else {
@@ -1534,6 +1540,8 @@ fn init_loaded_worker_state(
     let dev_info = backend.device_info().ok();
     let experts_resident = if let Some(g) = &engine.gguf_experts {
         g.total_experts
+    } else if let Some(f) = &engine.fitq_experts {
+        f.total_experts
     } else {
         let (p, c, d) = engine.tide.scheduler.cache.count_vram_resident();
         let _ = (nvfp4_slots, mxfp8_slots);
@@ -1547,8 +1555,11 @@ fn init_loaded_worker_state(
         .unwrap_or_else(|| "medium".into());
     let ab_ref = engine.ablation.as_ref();
     let model_info = ModelInfo {
-        source: if is_gguf { "gguf".into() } else { "stide".into() },
-        gguf_path: s.gguf_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        source: if fitq_path.is_some() { "fitq".into() } else if is_gguf { "gguf".into() } else { "stide".into() },
+        gguf_path: fitq_path
+            .as_ref()
+            .or(s.gguf_path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned()),
         dflash2_dir: s.dflash2_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
         max_ctx: s.max_ctx,
         kv_fmt: if s.kv_v_q4 { "k8v4".into() } else { "fp8".into() },
@@ -1773,8 +1784,8 @@ fn engine_worker_loop(
                         *shared.reasoning_effort.write().unwrap() = Some(eff);
                     }
                     let gguf_disp = settings
-                        .gguf_path
-                        .as_ref()
+                        .active_fitq_path()
+                        .or(settings.gguf_path.as_ref())
                         .unwrap_or(&settings.model_dir)
                         .to_string_lossy()
                         .into_owned();
@@ -1834,9 +1845,11 @@ fn engine_worker_loop(
                         continue;
                     };
                     let engine = &st.engine;
+                    let is_fitq = engine.fitq_experts.is_some();
                     let is_gguf = engine.gguf_experts.is_some();
+                    let is_resident = is_gguf || is_fitq;
                     let tel = engine.telemetry();
-                    let (pre, core, coda) = if is_gguf {
+                    let (pre, core, coda) = if is_resident {
                         let e = engine.cfg.n_routed_experts;
                         let mut p = 0usize;
                         let mut lc = 0usize;
@@ -1892,8 +1905,12 @@ fn engine_worker_loop(
                         "model": SERVED_MODEL_NAME,
                         "state": "ready",
                         "ready": true,
-                        "mode": if is_gguf { "gguf_100pct_vram" } else { "tidelm_adaptive" },
-                        "gguf_pool_gib": engine.gguf_experts.as_ref().map(|g| g.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                        "mode": if is_fitq { "fitq_100pct_vram" } else if is_gguf { "gguf_100pct_vram" } else { "tidelm_adaptive" },
+                        "gguf_pool_gib": engine
+                            .gguf_experts
+                            .as_ref()
+                            .map(|g| g.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+                            .or_else(|| engine.fitq_experts.as_ref().map(|f| f.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0))),
                         "rescue_policy": format!("{:?}", engine.tide.scheduler.tide_cfg.rescue_policy),
                         "last_prefill_tok_s": st.last_prefill_tok_s,
                         "last_decode_tok_s": st.last_decode_tok_s,
@@ -1904,10 +1921,10 @@ fn engine_worker_loop(
                             "queued": queue.len(),
                             "ctx": (0..st.n_lanes).map(|l| engine.lane_max_seq(l)).collect::<Vec<_>>(),
                         },
-                        "vram_hit_rate_pct": if is_gguf { 100.0 } else { tel.total_vram_hit_rate() * 100.0 },
-                        "prelude_hit_rate_pct": if is_gguf { 100.0 } else { pct(tel.vram_hits_prelude, tel.vram_misses_prelude) },
-                        "loop_core_hit_rate_pct": if is_gguf { 100.0 } else { pct(tel.vram_hits_loop, tel.vram_misses_loop) },
-                        "coda_hit_rate_pct": if is_gguf { 100.0 } else { pct(tel.vram_hits_coda, tel.vram_misses_coda) },
+                        "vram_hit_rate_pct": if is_resident { 100.0 } else { tel.total_vram_hit_rate() * 100.0 },
+                        "prelude_hit_rate_pct": if is_resident { 100.0 } else { pct(tel.vram_hits_prelude, tel.vram_misses_prelude) },
+                        "loop_core_hit_rate_pct": if is_resident { 100.0 } else { pct(tel.vram_hits_loop, tel.vram_misses_loop) },
+                        "coda_hit_rate_pct": if is_resident { 100.0 } else { pct(tel.vram_hits_coda, tel.vram_misses_coda) },
                         "stage1_sync_rescues": tel.stage1_sync_rescues,
                         "stage1_async_promotions": tel.stage1_async_promotions,
                         "stage1_skipped_tail_misses": tel.stage1_skipped_tail_misses,
@@ -3403,7 +3420,13 @@ fn handle_client(mut stream: TcpStream, cmd_tx: Sender<EngineCommand>, shared: A
             }
 
             let mut load_s = crate::settings::Settings::from_env();
-            load_s.gguf_path = Some(gguf_path);
+            if crate::settings::Settings::is_fitq_path(&gguf_path) {
+                load_s.fitq_path = Some(gguf_path);
+                load_s.gguf_path = None;
+            } else {
+                load_s.fitq_path = None;
+                load_s.gguf_path = Some(gguf_path);
+            }
             load_s.dflash2_dir = dflash2_dir;
             if let Some(ctx) = req.max_ctx {
                 load_s.max_ctx = ctx.clamp(2048, 262_144);

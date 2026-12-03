@@ -126,6 +126,20 @@ __device__ __forceinline__ gguf_half8 gguf_q20_to_half8(uint32_t qw16, float d, 
     return b;
 }
 
+// 8 values from two 32-bit nibble words + 8-bit qh slice -> gguf_half8 (Q5_0)
+__device__ __forceinline__ gguf_half8 gguf_q50_to_half8(uint32_t qa, uint32_t qb, uint32_t qh8, uint32_t shift, float d) {
+    gguf_half8 b;
+    b[0] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qa >> (0u  + shift)) & 0xFu) | (((qh8 >> 0u) & 1u) << 4)) - 16) * d);
+    b[1] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qa >> (8u  + shift)) & 0xFu) | (((qh8 >> 1u) & 1u) << 4)) - 16) * d);
+    b[2] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qa >> (16u + shift)) & 0xFu) | (((qh8 >> 2u) & 1u) << 4)) - 16) * d);
+    b[3] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qa >> (24u + shift)) & 0xFu) | (((qh8 >> 3u) & 1u) << 4)) - 16) * d);
+    b[4] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qb >> (0u  + shift)) & 0xFu) | (((qh8 >> 4u) & 1u) << 4)) - 16) * d);
+    b[5] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qb >> (8u  + shift)) & 0xFu) | (((qh8 >> 5u) & 1u) << 4)) - 16) * d);
+    b[6] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qb >> (16u + shift)) & 0xFu) | (((qh8 >> 6u) & 1u) << 4)) - 16) * d);
+    b[7] = static_cast<_Float16>(static_cast<float>(static_cast<int32_t>(((qb >> (24u + shift)) & 0xFu) | (((qh8 >> 7u) & 1u) << 4)) - 16) * d);
+    return b;
+}
+
 // Split activation load and WMMA execution so global_load_b128 overlaps weight dequant VALU!
 template <uint32_t MG>
 __device__ __forceinline__ void gguf_wmma_load_mg(
@@ -279,6 +293,7 @@ __device__ __forceinline__ void gguf_w13_store_tile(
 // ---------------------------------------------------------------------------
 template <uint32_t FMT> struct GgufW13Traits;
 template <> struct GgufW13Traits<19u> { static constexpr uint32_t BLK_B = 50u; };
+template <> struct GgufW13Traits<29u> { static constexpr uint32_t BLK_B = 56u; };
 template <> struct GgufW13Traits<16u> { static constexpr uint32_t BLK_B = 66u; };
 template <> struct GgufW13Traits<17u> { static constexpr uint32_t BLK_B = 74u; };
 template <> struct GgufW13Traits<22u> { static constexpr uint32_t BLK_B = 82u; };
@@ -356,6 +371,49 @@ __device__ __forceinline__ void gguf_w13_wmma_m64_body(
 
             gguf_wmma_load_mg<MG>(x16, o0, o1, o2, o3, k_sub + 24u, a0, a1, a2, a3);
             gguf_half8 b3 = gguf_iq1s_to_half8(g3, dl, d_off);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, b3, c0, c1, c2, c3);
+        }
+    } else if constexpr (FMT == 29u) {
+        // IQ1_M: 56 B / 256 (32B qs + 16B qh + 8B scales)
+        #pragma nounroll
+        for (uint32_t p64 = p_start; p64 < p_end; ++p64) {
+            uint32_t blk_idx = p64 >> 2;
+            uint32_t ib = ((p64 & 3u) << 1) + kh;
+            const uint8_t* blk = w_row_lds + blk_idx * 56u;
+            uint16_t sc0 = gguf_wmma_ld_u16(blk + 48u);
+            uint16_t sc1 = gguf_wmma_ld_u16(blk + 50u);
+            uint16_t sc2 = gguf_wmma_ld_u16(blk + 52u);
+            uint16_t sc3 = gguf_wmma_ld_u16(blk + 54u);
+            uint16_t d_bits = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            float d = gguf_f16_to_f32(d_bits);
+            uint16_t s16 = gguf_wmma_ld_u16(blk + 48u + 2u * (ib >> 1));
+            uint32_t sh = 6u * (ib & 1u);
+            float dl1 = d * static_cast<float>(2u * ((s16 >> sh) & 7u) + 1u);
+            float dl2 = d * static_cast<float>(2u * ((s16 >> (sh + 3u)) & 7u) + 1u);
+            uint32_t qh0 = blk[32u + 2u * ib];
+            uint32_t qh1 = blk[32u + 2u * ib + 1u];
+            uint32_t qs4 = gguf_wmma_ld_u32(blk + 4u * ib);
+            uint64_t g0 = GGUF_IQ1S_GRID[(qs4 & 0xFFu)          | ((qh0 & 7u) << 8)];
+            uint64_t g1 = GGUF_IQ1S_GRID[((qs4 >> 8) & 0xFFu)   | (((qh0 >> 4) & 7u) << 8)];
+            uint64_t g2 = GGUF_IQ1S_GRID[((qs4 >> 16) & 0xFFu)  | ((qh1 & 7u) << 8)];
+            uint64_t g3 = GGUF_IQ1S_GRID[((qs4 >> 24) & 0xFFu)  | (((qh1 >> 4) & 7u) << 8)];
+            uint32_t k_sub = (blk_idx << 8) + (ib << 5);
+            uint4 a0, a1, a2, a3;
+
+            gguf_wmma_load_mg<MG>(x16, o0, o1, o2, o3, k_sub + 0u, a0, a1, a2, a3);
+            gguf_half8 b0 = gguf_iq1s_to_half8(g0, dl1, ((qh0 & 0x08u) ? -0.125f : 0.125f) * dl1);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, b0, c0, c1, c2, c3);
+
+            gguf_wmma_load_mg<MG>(x16, o0, o1, o2, o3, k_sub + 8u, a0, a1, a2, a3);
+            gguf_half8 b1 = gguf_iq1s_to_half8(g1, dl1, ((qh0 & 0x80u) ? -0.125f : 0.125f) * dl1);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, b1, c0, c1, c2, c3);
+
+            gguf_wmma_load_mg<MG>(x16, o0, o1, o2, o3, k_sub + 16u, a0, a1, a2, a3);
+            gguf_half8 b2 = gguf_iq1s_to_half8(g2, dl2, ((qh1 & 0x08u) ? -0.125f : 0.125f) * dl2);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, b2, c0, c1, c2, c3);
+
+            gguf_wmma_load_mg<MG>(x16, o0, o1, o2, o3, k_sub + 24u, a0, a1, a2, a3);
+            gguf_half8 b3 = gguf_iq1s_to_half8(g3, dl2, ((qh1 & 0x80u) ? -0.125f : 0.125f) * dl2);
             gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, b3, c0, c1, c2, c3);
         }
     } else if constexpr (FMT == 16u) {
@@ -662,6 +720,7 @@ DEFINE_GGUF_W13_WMMA_KERNEL(smalltide_gguf_moe_w13_wmma_m64_iq2xs,  17u)
 DEFINE_GGUF_W13_WMMA_KERNEL(smalltide_gguf_moe_w13_wmma_m64_iq2s,   22u)
 DEFINE_GGUF_W13_WMMA_KERNEL(smalltide_gguf_moe_w13_wmma_m64_iq3xxs, 18u)
 DEFINE_GGUF_W13_WMMA_KERNEL(smalltide_gguf_moe_w13_wmma_m64_iq3s,  21u)
+DEFINE_GGUF_W13_WMMA_KERNEL(smalltide_gguf_moe_w13_wmma_m64_iq1m,  29u)
 
 #undef DEFINE_GGUF_W13_WMMA_KERNEL
 
@@ -696,6 +755,7 @@ template <> struct GgufW2Traits<39u> { static constexpr uint32_t ROW_B_1152 = 36
 template <> struct GgufW2Traits<40u> { static constexpr uint32_t ROW_B_1152 = 18u * 36u; }; // 648 B
 template <> struct GgufW2Traits<42u> { static constexpr uint32_t ROW_B_1152 = 18u * 18u; }; // 324 B
 template <> struct GgufW2Traits<20u> { static constexpr uint32_t ROW_B_1152 = 18u * 36u; }; // 648 B (IQ4_NL: 36 blocks x 18 B)
+template <> struct GgufW2Traits<6u>  { static constexpr uint32_t ROW_B_1152 = 22u * 36u; }; // 792 B (Q5_0: 36 blocks x 22 B)
 
 template <uint32_t FMT, uint32_t MG>
 __device__ __forceinline__ void gguf_w2_wmma_m64_body(
@@ -861,6 +921,29 @@ __device__ __forceinline__ void gguf_w2_wmma_m64_body(
                 b[7] = static_cast<_Float16>(static_cast<float>(GGUF_KVALUES_IQ4NL[(q3 >> 28) & 0xFu]) * d);
               gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, b, c0, c1, c2, c3); }
         }
+    } else if constexpr (FMT == 6u) {
+        // Q5_0: 22 B / 32 (f16 d + u32 qh + 16B qs), 64-step loop with kh half-block select
+        #pragma nounroll
+        for (uint32_t k = k_start; k < k_end; k += 64u) {
+            uint32_t k_base = k + (kh << 5);
+            const uint8_t* blk = w_row_lds + (k_base >> 5) * 22u;
+            float d = gguf_f16_to_f32(gguf_wmma_ld_u16(blk));
+            uint32_t qh = gguf_wmma_ld_u32(blk + 2u);
+            const uint8_t* qs = blk + 6u;
+            uint32_t q0 = gguf_wmma_ld_u32(qs);
+            uint32_t q1 = gguf_wmma_ld_u32(qs + 4u);
+            uint32_t q2 = gguf_wmma_ld_u32(qs + 8u);
+            uint32_t q3 = gguf_wmma_ld_u32(qs + 12u);
+            uint4 a0, a1, a2, a3;
+            gguf_wmma_load_mg<MG>(mid16, o0, o1, o2, o3, k_base + 0u, a0, a1, a2, a3);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, gguf_q50_to_half8(q0, q1, qh,       0u, d), c0, c1, c2, c3);
+            gguf_wmma_load_mg<MG>(mid16, o0, o1, o2, o3, k_base + 8u, a0, a1, a2, a3);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, gguf_q50_to_half8(q2, q3, qh >> 8u,  0u, d), c0, c1, c2, c3);
+            gguf_wmma_load_mg<MG>(mid16, o0, o1, o2, o3, k_base + 16u, a0, a1, a2, a3);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, gguf_q50_to_half8(q0, q1, qh >> 16u, 4u, d), c0, c1, c2, c3);
+            gguf_wmma_load_mg<MG>(mid16, o0, o1, o2, o3, k_base + 24u, a0, a1, a2, a3);
+            gguf_wmma_exec_mg<MG>(a0, a1, a2, a3, mask_last, gguf_q50_to_half8(q2, q3, qh >> 24u, 4u, d), c0, c1, c2, c3);
+        }
     } else {
         // Q2_0 (42, Unsloth fork): 18 B / 64
         #pragma nounroll
@@ -1021,5 +1104,6 @@ DEFINE_GGUF_W2_WMMA_KERNEL(smalltide_gguf_moe_w2_wmma_m64_mxfp4, 39u)
 DEFINE_GGUF_W2_WMMA_KERNEL(smalltide_gguf_moe_w2_wmma_m64_nvfp4, 40u)
 DEFINE_GGUF_W2_WMMA_KERNEL(smalltide_gguf_moe_w2_wmma_m64_q20,   42u)
 DEFINE_GGUF_W2_WMMA_KERNEL(smalltide_gguf_moe_w2_wmma_m64_iq4nl, 20u)
+DEFINE_GGUF_W2_WMMA_KERNEL(smalltide_gguf_moe_w2_wmma_m64_q50,   6u)
 
 #undef DEFINE_GGUF_W2_WMMA_KERNEL

@@ -292,6 +292,7 @@ pub struct Inkling2Engine<B: ComputeBackend> {
     pub dense: Inkling2DenseGpu<B>,
     pub tide: TideExecutor<B>,
     pub gguf_experts: Option<crate::gguf_experts::GgufExpertPool<B>>,
+    pub fitq_experts: Option<crate::fitq_experts::FitqExpertPool<B>>,
     pub ablation: Option<AblationBankGpu>,
     pub global_max_seq: usize,
     pub(crate) layer_states: Vec<LogicalLayerState>,
@@ -620,6 +621,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             dense,
             tide,
             gguf_experts: None,
+            fitq_experts: None,
             ablation: None,
             global_max_seq,
             layer_states,
@@ -689,6 +691,17 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// Attaches a 100%-VRAM-resident `GgufExpertPool` (disables Tide runtime transfers/rescues).
     pub fn attach_gguf_experts(&mut self, pool: crate::gguf_experts::GgufExpertPool<B>) {
         self.gguf_experts = Some(pool);
+    }
+
+    /// Attaches a 100%-VRAM-resident `FitqExpertPool` (disables Tide runtime transfers/rescues).
+    pub fn attach_fitq_experts(&mut self, pool: crate::fitq_experts::FitqExpertPool<B>) {
+        self.fitq_experts = Some(pool);
+    }
+
+    /// True when all 3,072 routed experts live 100%-resident in VRAM (GGUF or FITQ).
+    #[inline]
+    pub(crate) fn has_resident_experts(&self) -> bool {
+        self.gguf_experts.is_some() || self.fitq_experts.is_some()
     }
 
     /// Uploads a runtime dual-direction refusal bank into VRAM (`~864 KiB` for 48x2x2304 F32).
@@ -1347,7 +1360,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     pub fn post_decode_tide_step(&mut self) -> Result<()> {
         self.consume_route_log()?;
         self.tokens_decoded += 1;
-        if self.gguf_experts.is_none() {
+        if !self.has_resident_experts() {
             self.tide_step_pending = true;
         }
         Ok(())
@@ -1402,7 +1415,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let picks = self.route_picks(&words, num_logical, 0, ROUTE_WORDS);
             self.routes.push(lane, pos, token, 8, picks);
         }
-        if self.gguf_experts.is_some() {
+        if self.has_resident_experts() {
             return Ok(());
         }
         for il in 0..num_logical {
@@ -1540,7 +1553,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             self.kv_ensure_local(lane, None, pos.saturating_sub(local_win), pos + 1)?;
         }
         self.map_batch_rows.clear();
-        if self.gguf_experts.is_none() || is_expert_map_active() {
+        if !self.has_resident_experts() || is_expert_map_active() {
             self.map_batch_rows.extend(rows.iter().map(|&(lane, tok, pos)| (lane, pos, tok)));
         }
         let m = rows.len();
@@ -2445,7 +2458,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
     /// layer 0, `stride` words a layer): (expert, share of the layer's routing weight, missed =
     /// not resident in VRAM now and not rescued inline in this step, i.e. the pick was skipped).
     fn route_picks(&self, words: &[u32], n_log: usize, off: usize, stride: usize) -> Vec<(u16, f32, bool)> {
-        let gguf = self.gguf_experts.is_some();
+        let gguf = self.has_resident_experts();
         let mut picks = Vec::with_capacity(n_log * 8);
         for il in 0..n_log {
             let (phys, _) = crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16));
@@ -2478,7 +2491,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             .map(|il| crate::map_logical_to_physical(&self.cfg, smalltide_core::LogicalLayerId(il as u16)).0 .0 as usize)
             .collect();
         let routes = self.routes.recent(6.0, 400).into_iter().filter(|r| r.seq > since).collect();
-        if self.gguf_experts.is_some() {
+        if self.has_resident_experts() {
             return ExpertMap {
                 layers,
                 physical,
@@ -3240,7 +3253,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         self.verify_rescue_active = use_verify_rescue;
         self.map_batch_rows.clear();
-        if self.gguf_experts.is_none() || is_expert_map_active() {
+        if !self.has_resident_experts() || is_expert_map_active() {
             self.map_batch_rows
                 .extend(tokens.iter().enumerate().map(|(i, &t)| (self.active_lane, pos0 + i, t)));
         }
@@ -3300,7 +3313,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         }
         self.verify_rescue_active = use_verify_rescue;
         self.map_batch_rows.clear();
-        let record_map = self.gguf_experts.is_none() || is_expert_map_active();
+        let record_map = !self.has_resident_experts() || is_expert_map_active();
         let mut lanes = Vec::with_capacity(m);
         for sl in slices {
             for i in 0..sl.width {
@@ -3794,7 +3807,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         if m == 0 {
             return Ok(());
         }
-        let gguf = self.gguf_experts.is_some();
+        let gguf = self.has_resident_experts();
         if gguf && !is_expert_map_active() {
             self.batch_rows_run = 0;
             self.map_batch_rows.clear();
@@ -4242,8 +4255,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             s,
         )?;
 
-        // TideLM Adaptive Expert Dispatch or 100%-VRAM GGUF MoE Dispatch
-        if self.gguf_experts.is_some() {
+        // TideLM Adaptive Expert Dispatch or 100%-VRAM GGUF/FITQ MoE Dispatch
+        if self.has_resident_experts() {
             if let Some(d) = self.dump.as_mut() {
                 let mut rb = [0u8; 64];
                 self.backend.memcpy_d2h_sync(&mut rb, route_row, 0, s)?;
@@ -4259,29 +4272,55 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
             self.backend.seg_mark(if self.cfg.is_loop_core_layer(ip) { "moe(loop core)" } else { "moe(prelude/coda)" }, s);
             let t_moe = self.prof_mark(s);
-            let gguf = self.gguf_experts.as_ref().unwrap();
-            let meta = &gguf.layers[ip];
-            let n_exp = self.cfg.n_routed_experts;
-            let w13_layer = gguf.vram_pool.slice(meta.gate_up_pool_offset, n_exp * meta.gate_up_expert_bytes);
-            let w2_layer = gguf.vram_pool.slice(meta.down_pool_offset, n_exp * meta.down_expert_bytes);
-            self.backend.gguf_moe_decode_experts(
-                self.scratch.moe_mid,
-                self.scratch.moe_tmp,
-                self.scratch.moe_norm,
-                w13_layer,
-                meta.gate_up_scales,
-                w2_layer,
-                meta.down_scales,
-                topk_ids,
-                meta.gate_up_type,
-                meta.gate_up_expert_bytes,
-                meta.down_type,
-                meta.down_expert_bytes,
-                h,
-                self.cfg.intermediate_size,
-                self.cfg.num_experts_per_tok,
-                s,
-            )?;
+            if let Some(gguf) = self.gguf_experts.as_ref() {
+                let meta = &gguf.layers[ip];
+                let n_exp = self.cfg.n_routed_experts;
+                let w13_layer = gguf.vram_pool.slice(meta.gate_up_pool_offset, n_exp * meta.gate_up_expert_bytes);
+                let w2_layer = gguf.vram_pool.slice(meta.down_pool_offset, n_exp * meta.down_expert_bytes);
+                self.backend.gguf_moe_decode_experts(
+                    self.scratch.moe_mid,
+                    self.scratch.moe_tmp,
+                    self.scratch.moe_norm,
+                    w13_layer,
+                    meta.gate_up_scales,
+                    w2_layer,
+                    meta.down_scales,
+                    topk_ids,
+                    meta.gate_up_type,
+                    meta.gate_up_expert_bytes,
+                    meta.down_type,
+                    meta.down_expert_bytes,
+                    h,
+                    self.cfg.intermediate_size,
+                    self.cfg.num_experts_per_tok,
+                    s,
+                )?;
+            } else if let Some(fitq) = self.fitq_experts.as_ref() {
+                let meta = &fitq.layers[ip];
+                debug_assert!(
+                    self.scratch.moe_tmp.size_bytes
+                        >= self.cfg.num_experts_per_tok * 2 * self.cfg.intermediate_size * 4
+                );
+                // `moe_tmp` (`[8, 2304]`) safely aliases `mid` (`[8, 2*inter=2304]`) before `down` writes `moe_tmp`.
+                self.backend.fitq_moe_decode_experts(
+                    self.scratch.moe_tmp,
+                    self.scratch.moe_tmp,
+                    self.scratch.moe_norm,
+                    fitq.vram_pool,
+                    meta.gate_up_descs,
+                    meta.gate_up_sign_in,
+                    meta.down_descs,
+                    meta.down_sign_in,
+                    topk_ids,
+                    fitq.a8_scratch,
+                    meta.gate_up_rot_in,
+                    meta.down_rot_in,
+                    h,
+                    self.cfg.intermediate_size,
+                    self.cfg.num_experts_per_tok,
+                    s,
+                )?;
+            }
             let st = &self.layer_states[il];
             self.backend.gguf_moe_decode_post(
                 self.scratch.cur,
@@ -4805,8 +4844,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
         // Async routing-log readback (consumed at the next token boundary).
         // Routing log is read back at the next token boundary (stream idle by then).
-        // In GGUF mode, only read back single-step routes while the Expert Map UI is actively polling.
-        if self.gguf_experts.is_none() || (!is_prefill && is_expert_map_active()) {
+        // In GGUF/FITQ mode, only read back single-step routes while the Expert Map UI is actively polling.
+        if !self.has_resident_experts() || (!is_prefill && is_expert_map_active()) {
             self.route_log_inflight = true;
             self.route_log_is_prefill = is_prefill;
         } else {
@@ -4955,6 +4994,9 @@ impl<B: ComputeBackend> Drop for Inkling2Engine<B> {
         }
         if let Some(g) = self.gguf_experts.take() {
             let _ = g.free();
+        }
+        if let Some(f) = self.fitq_experts.take() {
+            let _ = f.free();
         }
         if let Some(ab) = self.ablation.take() {
             let _ = self.backend.free_device(ab.directions_buf);

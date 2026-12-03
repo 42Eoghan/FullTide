@@ -125,6 +125,55 @@ pub struct PrefillAttnParams {
     pub v_tiles: Option<DeviceBuf>,
 }
 
+/// GPU descriptor for one FITQ packed MoE matrix (`gate_up` or `down`), 32 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FitqExpertDesc {
+    pub streams_off: u64,
+    pub s_row_off: u64,
+    pub out_signs_off: u64,
+    pub unit: f32,
+    pub code_and_rot: u32,
+}
+
+/// 256-byte-aligned scratch layout inside `FitqExpertPool`'s `a8_scratch` buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct FitqA8Layout {
+    pub a_in_off: usize,
+    pub amax_in_off: usize,
+    pub suma_in_off: usize,
+    pub a_down_off: usize,
+    pub amax_down_off: usize,
+    pub suma_down_off: usize,
+    pub total_bytes: usize,
+}
+
+impl FitqA8Layout {
+    #[inline]
+    const fn align256(v: usize) -> usize {
+        (v + 255) & !255
+    }
+
+    pub const fn new(rows: usize, hidden: usize, inter: usize, top_k: usize) -> Self {
+        let a_in_off = 0;
+        let amax_in_off = Self::align256(a_in_off + rows * hidden);
+        let suma_in_off = Self::align256(amax_in_off + rows * 4);
+        let a_down_off = Self::align256(suma_in_off + rows * 4);
+        let amax_down_off = Self::align256(a_down_off + rows * top_k * inter);
+        let suma_down_off = Self::align256(amax_down_off + rows * top_k * 4);
+        let total_bytes = Self::align256(suma_down_off + rows * top_k * 4);
+        Self {
+            a_in_off,
+            amax_in_off,
+            suma_in_off,
+            a_down_off,
+            amax_down_off,
+            suma_down_off,
+            total_bytes,
+        }
+    }
+}
+
 /// Expert-grouped MoE launch for prefill (see `moe_grouped`).
 #[derive(Debug, Clone, Copy)]
 pub struct GroupedMoeParams {
@@ -1224,4 +1273,107 @@ pub trait ComputeBackend: Send + Sync {
         cap: usize,
         stream: Stream,
     ) -> Result<()>;
+
+    /// 100%-VRAM FITQ A8 MoE decode for `T=1`: `mid[top_k][2*inter] -> tmp[top_k][hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_moe_decode_experts(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _vram_pool: DeviceBuf,
+        _w13_descs: DeviceBuf,
+        _w13_sign_in: DeviceBuf,
+        _w2_descs: DeviceBuf,
+        _w2_sign_in: DeviceBuf,
+        _topk_ids: DeviceBuf,
+        _a8_scratch: DeviceBuf,
+        _w13_rot_in: usize,
+        _w2_rot_in: usize,
+        _hidden: usize,
+        _inter: usize,
+        _top_k: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("fitq_moe_decode_experts".into()))
+    }
+
+    /// 100%-VRAM FITQ A8 grouped scalar MoE (`T >= 2`, `SMALLTIDE_FITQ_MOE_SCALAR=1`).
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_moe_grouped(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _vram_pool: DeviceBuf,
+        _w13_descs: DeviceBuf,
+        _w13_sign_in: DeviceBuf,
+        _w2_descs: DeviceBuf,
+        _w2_sign_in: DeviceBuf,
+        _work: DeviceBuf,
+        _pairs: DeviceBuf,
+        _route: DeviceBuf,
+        _a8_scratch: DeviceBuf,
+        _rows: usize,
+        _n_work: usize,
+        _w13_rot_in: usize,
+        _w2_rot_in: usize,
+        _hidden: usize,
+        _inter: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("fitq_moe_grouped".into()))
+    }
+
+    /// 100%-VRAM FITQ A8 grouped native `iu8` WMMA MoE (`T >= 2`, host-planned).
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_moe_grouped_wmma(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _vram_pool: DeviceBuf,
+        _w13_descs: DeviceBuf,
+        _w13_sign_in: DeviceBuf,
+        _w2_descs: DeviceBuf,
+        _w2_sign_in: DeviceBuf,
+        _work: DeviceBuf,
+        _pairs: DeviceBuf,
+        _route: DeviceBuf,
+        _a8_scratch: DeviceBuf,
+        _rows: usize,
+        _n_work: usize,
+        _w13_rot_in: usize,
+        _w2_rot_in: usize,
+        _hidden: usize,
+        _inter: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("fitq_moe_grouped_wmma".into()))
+    }
+
+    /// Zero-sync GPU-grouped FITQ A8 native `iu8` WMMA MoE (`rows <= 1024`).
+    #[allow(clippy::too_many_arguments)]
+    fn fitq_moe_grouped_wmma_gpu_plan(
+        &self,
+        _mid: DeviceBuf,
+        _tmp: DeviceBuf,
+        _x: DeviceBuf,
+        _route: DeviceBuf,
+        _desc: DeviceBuf,
+        _vram_pool: DeviceBuf,
+        _w13_descs: DeviceBuf,
+        _w13_sign_in: DeviceBuf,
+        _w2_descs: DeviceBuf,
+        _w2_sign_in: DeviceBuf,
+        _a8_scratch: DeviceBuf,
+        _rows: usize,
+        _w13_rot_in: usize,
+        _w2_rot_in: usize,
+        _hidden: usize,
+        _inter: usize,
+        _stream: Stream,
+    ) -> Result<()> {
+        Err(crate::SmallTideError::Unsupported("fitq_moe_grouped_wmma_gpu_plan".into()))
+    }
 }

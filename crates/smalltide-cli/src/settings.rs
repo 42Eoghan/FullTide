@@ -13,7 +13,7 @@ use smalltide_io::tokenizer::BpeTokenizer;
 use smalltide_model_inkling2::engine::Inkling2Engine;
 use smalltide_model_inkling2::weights::Inkling2DenseGpu;
 use smalltide_tide::{PriorsStore, TideExecutor, TidePriors};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -164,6 +164,8 @@ pub struct Settings {
     pub model_dir: PathBuf,
     /// Optional path to a standalone GGUF checkpoint (`SMALLTIDE_GGUF`), bypassing safetensors/`experts.stide`.
     pub gguf_path: Option<PathBuf>,
+    /// Optional path to a standalone FITQ checkpoint (`SMALLTIDE_FITQ`).
+    pub fitq_path: Option<PathBuf>,
     pub max_ctx: usize,
     pub rescue_policy: RescuePolicy,
     pub nvfp4_slots: Option<usize>,
@@ -200,7 +202,22 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn is_fitq_path(p: &Path) -> bool {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("fitq"))
+    }
+
+    pub fn active_fitq_path(&self) -> Option<&PathBuf> {
+        self.fitq_path
+            .as_ref()
+            .or_else(|| self.gguf_path.as_ref().filter(|p| Self::is_fitq_path(p)))
+    }
+
     pub fn has_startup_model(&self) -> bool {
+        if let Some(fitq) = self.active_fitq_path() {
+            return fitq.is_file();
+        }
         if let Some(gguf) = &self.gguf_path {
             return gguf.is_file();
         }
@@ -271,6 +288,7 @@ impl Settings {
             dflash2_dir: var("SMALLTIDE_DFLASH2_DIR").map(PathBuf::from),
             model_dir,
             gguf_path: var("SMALLTIDE_GGUF").map(PathBuf::from),
+            fitq_path: var("SMALLTIDE_FITQ").map(PathBuf::from),
             max_ctx: parse("SMALLTIDE_MAX_CTX", 16_384, "a token count"),
             rescue_policy,
             nvfp4_slots: parse_auto("SMALLTIDE_NVFP4_SLOTS"),
@@ -295,6 +313,7 @@ pub struct Loaded {
     pub mxfp8_slots: usize,
     pub lm_head_fmt: String,
     pub is_gguf: bool,
+    pub fitq_path: Option<PathBuf>,
 }
 
 /// Parses `SMALLTIDE_DENSE_FMT` (`fp8` default or `bf16`).
@@ -360,20 +379,71 @@ fn find_dflash2_path(s: &Settings, primary_path: &std::path::Path) -> Option<Pat
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Loads the engine directly from a standalone GGUF checkpoint (`SMALLTIDE_GGUF`), keeping all
-/// 3,072 MoE experts 100%-resident in GDDR6 alongside FP8 dense, native Q4_K `lm_head`, and optional DFlash 2.
-fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize) -> Result<Loaded, String> {
-    if !gguf_path.is_file() {
-        return Err(format!("GGUF file not found: '{}'", gguf_path.display()));
+enum ResidentCheckpoint<'a> {
+    Gguf(&'a Path),
+    Fitq(&'a Path),
+}
+
+fn lm_head_fmt_name(dense: &Inkling2DenseGpu<HipBackend>) -> String {
+    if dense.unembed_fp8.is_q4_k {
+        "Q4_K"
+    } else if dense.unembed_fp8.is_bf16 {
+        "BF16"
+    } else if dense.unembed_fp8.is_swz {
+        "FP8_SWZ"
+    } else {
+        "FP8"
+    }
+    .to_string()
+}
+
+/// Loads the engine from a standalone 100%-VRAM GGUF or FITQ checkpoint alongside FP8 dense and optional DFlash 2.
+fn try_build_engine_resident(s: &Settings, src: ResidentCheckpoint<'_>, lanes: usize) -> Result<Loaded, String> {
+    let primary_path = match src {
+        ResidentCheckpoint::Gguf(p) => p,
+        ResidentCheckpoint::Fitq(p) => p,
+    };
+    let is_fitq = matches!(src, ResidentCheckpoint::Fitq(_));
+    let kind_label = if is_fitq { "FITQ" } else { "GGUF" };
+    if !primary_path.is_file() {
+        return Err(format!("{kind_label} file not found: '{}'", primary_path.display()));
     }
     let cfg = Inkling2Config::default();
     let t_start = Instant::now();
     let dense_bf16 = try_parse_dense_bf16()?;
 
-    let gguf = smalltide_io::gguf::Gguf::open(gguf_path).map_err(|e| format!("open GGUF: {e}"))?;
-    let tok = BpeTokenizer::from_gguf(&gguf).map_err(|e| format!("load BPE tokenizer from GGUF: {e}"))?;
-    let dense_host = Inkling2DenseHost::load_from_gguf(&cfg, &gguf, gguf_path, dense_bf16)
-        .map_err(|e| format!("load GGUF dense weights: {e}"))?;
+    let mut opened_gguf = None;
+    let mut opened_fitq = None;
+    let (tok, dense_host) = match src {
+        ResidentCheckpoint::Gguf(gguf_path) => {
+            let gguf = smalltide_io::gguf::Gguf::open(gguf_path).map_err(|e| format!("open GGUF: {e}"))?;
+            let tok = BpeTokenizer::from_gguf(&gguf).map_err(|e| format!("load BPE tokenizer from GGUF: {e}"))?;
+            let dense_host = Inkling2DenseHost::load_from_gguf(&cfg, &gguf, gguf_path, dense_bf16)
+                .map_err(|e| format!("load GGUF dense weights: {e}"))?;
+            opened_gguf = Some(gguf);
+            (tok, dense_host)
+        }
+        ResidentCheckpoint::Fitq(fitq_path) => {
+            let fitq = smalltide_io::fitq::FitqFile::open(fitq_path).map_err(|e| format!("open FITQ: {e}"))?;
+            let tok_path = fitq_path
+                .parent()
+                .map(|d| d.join("tokenizer.json"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| s.model_dir.join("tokenizer.json"));
+            if !tok_path.is_file() {
+                return Err(format!(
+                    "tokenizer.json not found next to '{}' or at '{}'",
+                    fitq_path.display(),
+                    tok_path.display()
+                ));
+            }
+            let tok = BpeTokenizer::from_file(&tok_path).map_err(|e| format!("load tokenizer.json: {e}"))?;
+            let dense_host = Inkling2DenseHost::load_from_fitq(&cfg, &fitq, fitq_path, dense_bf16)
+                .map_err(|e| format!("load FITQ dense weights: {e}"))?;
+            opened_fitq = Some(fitq);
+            (tok, dense_host)
+        }
+    };
     if dense_bf16 {
         println!(
             "[dense] native BF16 dense weights ({:.2} GiB VRAM; set SMALLTIDE_DENSE_FMT=fp8 for compact ~0.91 GiB)",
@@ -385,7 +455,7 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
     spawn_gpu_heartbeat(backend.clone());
     let info_before = backend.device_info().map_err(|e| format!("device_info before: {e}"))?;
     let dense_gpu = Inkling2DenseGpu::upload(backend.clone(), dense_host)
-        .map_err(|e| format!("upload GGUF dense GPU: {e}"))?;
+        .map_err(|e| format!("upload {kind_label} dense GPU: {e}"))?;
     smalltide_model_inkling2::engine::set_prefill_chunk(parse("SMALLTIDE_PREFILL_CHUNK", 512usize, "a token count (64 to 1024)"));
 
     let (extra_lanes, lane_ctx, kv_pool_pages, _kv_max_pages, _single_page_bytes, _est_kv_bytes) =
@@ -393,9 +463,9 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
 
     let drafter = if s.spec {
         if s.drafter_kind == "dspark" {
-            return Err("SMALLTIDE_DRAFTER=dspark is not supported with GGUF; use dflash2".into());
+            return Err(format!("SMALLTIDE_DRAFTER=dspark is not supported with {kind_label}; use dflash2"));
         }
-        let dflash2_path = find_dflash2_path(s, gguf_path);
+        let dflash2_path = find_dflash2_path(s, primary_path);
         let Some(path) = dflash2_path else {
             return Err(
                 "Speculative DFlash 2 is enabled (spec=true), but model.safetensors was not found. \
@@ -429,9 +499,9 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
     };
 
     let tide = TideExecutor::new_gguf_dummy(backend.clone(), cfg.clone())
-        .map_err(|e| format!("TideExecutor GGUF dummy: {e}"))?;
+        .map_err(|e| format!("TideExecutor {kind_label} dummy: {e}"))?;
     let mut engine = Inkling2Engine::new(cfg.clone(), dense_gpu, tide, s.max_ctx, kv_pool_pages, s.kv_v_q4)
-        .map_err(|e| format!("create Inkling2Engine (GGUF): {e}"))?;
+        .map_err(|e| format!("create Inkling2Engine ({kind_label}): {e}"))?;
     if extra_lanes > 0 {
         engine.add_lanes(extra_lanes, lane_ctx).map_err(|e| format!("allocate lanes: {e}"))?;
     }
@@ -456,20 +526,44 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
     }
     engine.preallocate_rows_buffers().map_err(|e| format!("allocate rows buffers: {e}"))?;
 
-    let pool = smalltide_model_inkling2::gguf_experts::GgufExpertPool::upload_from_gguf(
-        backend.clone(),
-        &cfg,
-        &gguf,
-        gguf_path,
-    )
-    .map_err(|e| format!("upload GGUF experts: {e}"))?;
-    let (head_gbps, tail_gbps) = pool
-        .probe_vram_bandwidth(engine.tide.compute_stream)
-        .map_err(|e| format!("probe GGUF VRAM bandwidth: {e}"))?;
-    let n_experts_resident = pool.total_experts;
-    engine.attach_gguf_experts(pool);
+    let (n_experts_resident, head_gbps, tail_gbps) = match src {
+        ResidentCheckpoint::Gguf(gguf_path) => {
+            let gguf = opened_gguf.as_ref().unwrap();
+            let pool = smalltide_model_inkling2::gguf_experts::GgufExpertPool::upload_from_gguf(
+                backend.clone(),
+                &cfg,
+                gguf,
+                gguf_path,
+            )
+            .map_err(|e| format!("upload GGUF experts: {e}"))?;
+            let bw = pool
+                .probe_vram_bandwidth(engine.tide.compute_stream)
+                .map_err(|e| format!("probe GGUF VRAM bandwidth: {e}"))?;
+            let n = pool.total_experts;
+            engine.attach_gguf_experts(pool);
+            (n, bw.0, bw.1)
+        }
+        ResidentCheckpoint::Fitq(fitq_path) => {
+            let fitq = opened_fitq.as_ref().unwrap();
+            let max_rows = smalltide_model_inkling2::engine::prefill_chunk().max(8);
+            let pool = smalltide_model_inkling2::fitq_experts::FitqExpertPool::upload_from_fitq(
+                backend.clone(),
+                &cfg,
+                fitq,
+                fitq_path,
+                max_rows,
+            )
+            .map_err(|e| format!("upload FITQ experts: {e}"))?;
+            let bw = pool
+                .probe_vram_bandwidth(engine.tide.compute_stream)
+                .map_err(|e| format!("probe FITQ VRAM bandwidth: {e}"))?;
+            let n = pool.total_experts;
+            engine.attach_fitq_experts(pool);
+            (n, bw.0, bw.1)
+        }
+    };
 
-    if let Some(ab_path) = smalltide_io::gguf_ablate::find_matching_ablation_gguf(gguf_path, s.ablate_gguf.as_deref()) {
+    if let Some(ab_path) = smalltide_io::gguf_ablate::find_matching_ablation_gguf(primary_path, s.ablate_gguf.as_deref()) {
         match smalltide_io::gguf_ablate::AblationBankHost::load(&ab_path, cfg.hidden_size, cfg.num_logical_layers()) {
             Ok(bank) => {
                 engine
@@ -491,21 +585,12 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
         return Err(format!("SMALLTIDE_ABLATE_GGUF file not found: '{}'", explicit.display()));
     }
 
-    let lm_fmt = if engine.dense.unembed_fp8.is_q4_k {
-        "Q4_K"
-    } else if engine.dense.unembed_fp8.is_bf16 {
-        "BF16"
-    } else if engine.dense.unembed_fp8.is_swz {
-        "FP8_SWZ"
-    } else {
-        "FP8"
-    }
-    .to_string();
+    let lm_fmt = lm_head_fmt_name(&engine.dense);
     let gib = (1u64 << 30) as f64;
     let info = backend.device_info().map_err(|e| format!("device_info ready: {e}"))?;
     let used_gib = info_before.free_vram_bytes.saturating_sub(info.free_vram_bytes) as f64 / gib;
     println!(
-        "[Ready in {:.2}s] GGUF 100%-VRAM ({}/{} experts, lm_head={}) | used {:.2} GiB, free {:.2}/{:.2} GiB | GDDR6 BW head={:.1} tail={:.1} GB/s | KV({} ctx): {:.2} GiB{}",
+        "[Ready in {:.2}s] {kind_label} 100%-VRAM ({}/{} experts, lm_head={}) | used {:.2} GiB, free {:.2}/{:.2} GiB | GDDR6 BW head={:.1} tail={:.1} GB/s | KV({} ctx): {:.2} GiB{}",
         t_start.elapsed().as_secs_f64(),
         n_experts_resident,
         n_experts_resident,
@@ -519,13 +604,25 @@ fn try_build_engine_gguf(s: &Settings, gguf_path: &std::path::Path, lanes: usize
         engine.kv_vram_bytes() as f64 / gib,
         if engine.drafter_is_dflash2() { " | DFlash2 ON" } else { "" },
     );
-    Ok(Loaded { engine, tok, backend, nvfp4_slots: 0, mxfp8_slots: 0, lm_head_fmt: lm_fmt, is_gguf: true })
+    Ok(Loaded {
+        engine,
+        tok,
+        backend,
+        nvfp4_slots: 0,
+        mxfp8_slots: 0,
+        lm_head_fmt: lm_fmt,
+        is_gguf: !is_fitq,
+        fitq_path: is_fitq.then(|| primary_path.to_path_buf()),
+    })
 }
 
 /// Fallible engine builder used by `serve` (hot-reload / standby) and `build_engine`.
 pub fn try_build_engine(s: &Settings, lanes: usize) -> Result<Loaded, String> {
+    if let Some(fitq_path) = s.active_fitq_path() {
+        return try_build_engine_resident(s, ResidentCheckpoint::Fitq(fitq_path), lanes);
+    }
     if let Some(gguf_path) = s.gguf_path.as_ref() {
-        return try_build_engine_gguf(s, gguf_path, lanes);
+        return try_build_engine_resident(s, ResidentCheckpoint::Gguf(gguf_path), lanes);
     }
     try_build_engine_stide(s, lanes)
 }
@@ -950,7 +1047,7 @@ fn try_build_engine_stide(s: &Settings, lanes: usize) -> Result<Loaded, String> 
         engine.tide.scheduler.cache.count_ram_resident(),
         s.rescue_policy,
     );
-    Ok(Loaded { engine, tok, backend, nvfp4_slots, mxfp8_slots, lm_head_fmt: "FP8".to_string(), is_gguf: false })
+    Ok(Loaded { engine, tok, backend, nvfp4_slots, mxfp8_slots, lm_head_fmt: "FP8".to_string(), is_gguf: false, fitq_path: None })
 }
 
 fn cfg_for_log() -> Inkling2Config {

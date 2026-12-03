@@ -81,6 +81,8 @@ enum Stored {
     /// F32 conv2d patch embedding `[out][channel][y][x]` (the mmproj GGUF): back to the linear
     /// `[out][(y * 20 + x) * 3 + channel]` layout of the checkpoint
     F32PatchConv,
+    /// FITQ `int8row` lookup table (`scale` fp16 `[rows]` + `u8` `[rows * cols]`) decoded to BF16.
+    Int8Row { scale_off: u64, rows: usize, cols: usize },
 }
 
 /// A tensor's place: file offset, bytes the tower reads (BF16), storage.
@@ -295,6 +297,61 @@ impl VisionTower {
         Ok(t)
     }
 
+    /// The vision tower embedded inside a `.fitq` checkpoint (`model.visual.*`).
+    pub fn open_fitq(fitq_path: &Path, text_hidden: usize) -> Result<Self> {
+        use smalltide_io::fitq::{FitqFile, FitqKind};
+        let fitq = FitqFile::open(fitq_path).map_err(|e| err(format!("{}: {e}", fitq_path.display())))?;
+        let mut at = BTreeMap::new();
+        for (name, rec) in &fitq.tensors {
+            let Some(n) = name.strip_prefix(P) else { continue };
+            match &rec.kind {
+                FitqKind::Exact { dtype } if dtype == "BF16" => {
+                    let (off, len) = rec.part("data")?;
+                    at.insert(
+                        n.to_string(),
+                        At { off: fitq.data_start + off, len: len as usize, stored: Stored::Bf16 },
+                    );
+                }
+                FitqKind::Exact { dtype } if dtype == "F32" => {
+                    let (off, len) = rec.part("data")?;
+                    at.insert(
+                        n.to_string(),
+                        At { off: fitq.data_start + off, len: (len as usize) / 2, stored: Stored::F32 },
+                    );
+                }
+                FitqKind::Int8Row => {
+                    if rec.shape.len() != 2 {
+                        return Err(err(format!("{name}: expected 2D shape for int8row")));
+                    }
+                    let (rows, cols) = (rec.shape[0], rec.shape[1]);
+                    let (s_off, s_len) = rec.part("scale")?;
+                    let (u_off, u_len) = rec.part("u8")?;
+                    if s_len as usize != rows * 2 || u_len as usize != rows * cols {
+                        return Err(err(format!("{name}: int8row part length mismatch")));
+                    }
+                    at.insert(
+                        n.to_string(),
+                        At {
+                            off: fitq.data_start + u_off,
+                            len: rows * cols * 2,
+                            stored: Stored::Int8Row {
+                                scale_off: fitq.data_start + s_off,
+                                rows,
+                                cols,
+                            },
+                        },
+                    );
+                }
+                other => {
+                    return Err(err(format!("{name}: unsupported vision FITQ kind {other:?}")));
+                }
+            }
+        }
+        let t = VisionTower { path: fitq_path.to_path_buf(), at, out: text_hidden };
+        t.check()?;
+        Ok(t)
+    }
+
     /// Every tensor the tower reads is there, with the size it is written for.
     fn check(&self) -> Result<()> {
         let text_hidden = self.out;
@@ -341,6 +398,24 @@ impl VisionTower {
                     let conv: Vec<u16> = dst.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                     for (o, v) in dst.chunks_exact_mut(2).zip(unconv_patch(&conv)) {
                         o.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            Stored::Int8Row { scale_off, rows, cols } => {
+                use smalltide_io::fitq::f16_to_f32;
+                let mut u8_buf = vec![0u8; rows * cols];
+                f.read_exact(&mut u8_buf)?;
+                let mut scale_buf = vec![0u8; rows * 2];
+                f.seek(SeekFrom::Start(scale_off))?;
+                f.read_exact(&mut scale_buf)?;
+                for r in 0..rows {
+                    let s = f16_to_f32(u16::from_le_bytes([scale_buf[2 * r], scale_buf[2 * r + 1]]));
+                    let src = &u8_buf[r * cols..(r + 1) * cols];
+                    let out = &mut dst[r * cols * 2..(r + 1) * cols * 2];
+                    for (c, &u) in src.iter().enumerate() {
+                        let b = to_bf(s * ((u as i32 - 128) as f32)).to_le_bytes();
+                        out[2 * c] = b[0];
+                        out[2 * c + 1] = b[1];
                     }
                 }
             }

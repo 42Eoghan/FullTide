@@ -10,6 +10,7 @@
 pub mod dflash2;
 pub mod drafter;
 pub mod engine;
+pub mod fitq_experts;
 pub mod gguf_experts;
 pub mod kv_pager;
 pub mod prefill;

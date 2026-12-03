@@ -1274,6 +1274,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let slot_table = self.tide.gpu_slot_table.slice(ip * n_exp * 4, n_exp * 4);
             if self.gguf_experts.is_some() {
                 self.run_gguf_grouped_moe(ip, route, m, false)?;
+            } else if self.fitq_experts.is_some() {
+                self.run_fitq_grouped_moe(ip, route, m, false)?;
             } else {
                 // The rows of a batched round are rescued like a verify block's (a no-op unless the
                 // round armed it: `begin_rows_rescue`).
@@ -1327,6 +1329,8 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
             let slot_table = self.tide.gpu_slot_table.slice(ip * n_exp * 4, n_exp * 4);
             let dump_ids = if self.gguf_experts.is_some() {
                 self.run_gguf_grouped_moe(ip, route, m, self.dump.is_some())?
+            } else if self.fitq_experts.is_some() {
+                self.run_fitq_grouped_moe(ip, route, m, self.dump.is_some())?
             } else {
                 // Inline GPU-side rescue check (zero-sync when layer is 100% resident or rescue disabled).
                 self.queue_verify_rescue_check(il, ip, route, m)?;
@@ -1429,6 +1433,139 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
         Ok(())
     }
 
+    fn group_moe_pairs_host(rb: &[u8], m: usize, n_exp: usize, need_ids: bool) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let word = |i: usize| u32::from_le_bytes([rb[4 * i], rb[4 * i + 1], rb[4 * i + 2], rb[4 * i + 3]]);
+        let mut ids = if need_ids { vec![0u32; m * 8] } else { Vec::new() };
+        let mut by_expert: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+        for r in 0..m {
+            for k in 0..8 {
+                let e = word(r * 16 + k) as usize;
+                if need_ids {
+                    ids[r * 8 + k] = e as u32;
+                }
+                by_expert[e.min(n_exp - 1)].push((r * 8 + k) as u32);
+            }
+        }
+        let mut work: Vec<u32> = Vec::new();
+        let mut pairs: Vec<u32> = Vec::new();
+        for (exp_id, prs) in by_expert.into_iter().enumerate() {
+            if prs.is_empty() {
+                continue;
+            }
+            for chunk in prs.chunks(MOE_PAIRS_PER_ITEM_M64) {
+                work.extend_from_slice(&[exp_id as u32, pairs.len() as u32, chunk.len() as u32, 0]);
+                pairs.extend_from_slice(chunk);
+            }
+        }
+        (work, pairs, ids)
+    }
+
+    /// Groups routed pairs and runs 100%-VRAM FITQ A8 MoE grouped kernels into `pf.moe_tmp` (unweighted).
+    fn run_fitq_grouped_moe(&mut self, ip: usize, route: DeviceBuf, m: usize, need_ids: bool) -> Result<Vec<u32>> {
+        let s = self.tide.compute_stream;
+        let h = self.cfg.hidden_size;
+        let inter = self.cfg.intermediate_size;
+        let n_exp = self.cfg.n_routed_experts;
+        let use_scalar = std::env::var_os("SMALLTIDE_FITQ_MOE_SCALAR").is_some();
+
+        if !use_scalar && !need_ids && m <= 1024 {
+            let (tmp, x, desc) = {
+                let pf = self.pf.as_ref().unwrap();
+                (pf.moe_tmp, pf.moe_norm, pf.desc)
+            };
+            debug_assert!(tmp.size_bytes >= m * 8 * 2 * inter * 4);
+            let fitq = self.fitq_experts.as_ref().unwrap();
+            let meta = &fitq.layers[ip];
+            self.backend.fitq_moe_grouped_wmma_gpu_plan(
+                tmp,
+                tmp,
+                x,
+                route,
+                desc,
+                fitq.vram_pool,
+                meta.gate_up_descs,
+                meta.gate_up_sign_in,
+                meta.down_descs,
+                meta.down_sign_in,
+                fitq.a8_scratch,
+                m,
+                meta.gate_up_rot_in,
+                meta.down_rot_in,
+                h,
+                inter,
+                s,
+            )?;
+            return Ok(Vec::new());
+        }
+
+        let mut rb = vec![0u8; m * 16 * 4];
+        self.backend.memcpy_d2h_sync(&mut rb, route.slice(0, m * 64), 0, s)?;
+        let (work, pairs, ids) = Self::group_moe_pairs_host(&rb, m, n_exp, need_ids);
+        let n_work = work.len() / 4;
+        if n_work == 0 {
+            return Ok(ids);
+        }
+        let work_bytes = work.len() * 4;
+        let pairs_bytes = pairs.len() * 4;
+        let mut words = work;
+        words.extend_from_slice(&pairs);
+        self.upload_desc(&words)?;
+
+        let (tmp, x, desc) = {
+            let pf = self.pf.as_ref().unwrap();
+            (pf.moe_tmp, pf.moe_norm, pf.desc)
+        };
+        debug_assert!(tmp.size_bytes >= m * 8 * 2 * inter * 4);
+        let fitq = self.fitq_experts.as_ref().unwrap();
+        let meta = &fitq.layers[ip];
+        if use_scalar {
+            self.backend.fitq_moe_grouped(
+                tmp,
+                tmp,
+                x,
+                fitq.vram_pool,
+                meta.gate_up_descs,
+                meta.gate_up_sign_in,
+                meta.down_descs,
+                meta.down_sign_in,
+                desc.slice(0, work_bytes),
+                desc.slice(work_bytes, pairs_bytes),
+                route,
+                fitq.a8_scratch,
+                m,
+                n_work,
+                meta.gate_up_rot_in,
+                meta.down_rot_in,
+                h,
+                inter,
+                s,
+            )?;
+        } else {
+            self.backend.fitq_moe_grouped_wmma(
+                tmp,
+                tmp,
+                x,
+                fitq.vram_pool,
+                meta.gate_up_descs,
+                meta.gate_up_sign_in,
+                meta.down_descs,
+                meta.down_sign_in,
+                desc.slice(0, work_bytes),
+                desc.slice(work_bytes, pairs_bytes),
+                route,
+                fitq.a8_scratch,
+                m,
+                n_work,
+                meta.gate_up_rot_in,
+                meta.down_rot_in,
+                h,
+                inter,
+                s,
+            )?;
+        }
+        Ok(ids)
+    }
+
     /// Groups routed pairs (GPU-side for WMMA prefill, host fallback for scalar / dump)
     /// and runs 100%-VRAM GGUF MoE grouped kernels into `pf.moe_tmp` (unweighted).
     fn run_gguf_grouped_moe(&mut self, ip: usize, route: DeviceBuf, m: usize, need_ids: bool) -> Result<Vec<u32>> {
@@ -1473,31 +1610,7 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
         let mut rb = vec![0u8; m * 16 * 4];
         self.backend.memcpy_d2h_sync(&mut rb, route.slice(0, m * 64), 0, s)?;
-        let word = |i: usize| u32::from_le_bytes([rb[4 * i], rb[4 * i + 1], rb[4 * i + 2], rb[4 * i + 3]]);
-
-        let mut ids = if need_ids { vec![0u32; m * 8] } else { Vec::new() };
-        let mut by_expert: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
-        for r in 0..m {
-            for k in 0..8 {
-                let e = word(r * 16 + k) as usize;
-                if need_ids {
-                    ids[r * 8 + k] = e as u32;
-                }
-                by_expert[e.min(n_exp - 1)].push((r * 8 + k) as u32);
-            }
-        }
-
-        let mut work: Vec<u32> = Vec::new();
-        let mut pairs: Vec<u32> = Vec::new();
-        for (exp_id, prs) in by_expert.into_iter().enumerate() {
-            if prs.is_empty() {
-                continue;
-            }
-            for chunk in prs.chunks(MOE_PAIRS_PER_ITEM_M64) {
-                work.extend_from_slice(&[exp_id as u32, pairs.len() as u32, chunk.len() as u32, 0]);
-                pairs.extend_from_slice(chunk);
-            }
-        }
+        let (work, pairs, ids) = Self::group_moe_pairs_host(&rb, m, n_exp, need_ids);
         let n_work = work.len() / 4;
         if n_work == 0 {
             return Ok(ids);
@@ -1564,15 +1677,19 @@ impl<B: ComputeBackend> Inkling2Engine<B> {
 
     /// Plans and runs the expert-grouped MoE for one physical layer over `m` rows.
     fn prefill_moe(&mut self, ip: usize, m: usize) -> Result<Vec<u32>> {
-        if self.gguf_experts.is_some() {
+        if self.has_resident_experts() {
             let s = self.tide.compute_stream;
             let h = self.cfg.hidden_size;
             let n_exp = self.cfg.n_routed_experts;
             let route = self.pf.as_ref().unwrap().route;
-            let ids = self.run_gguf_grouped_moe(ip, route, m, self.dump.is_some())?;
+            let ids = if self.gguf_experts.is_some() {
+                self.run_gguf_grouped_moe(ip, route, m, self.dump.is_some())?
+            } else {
+                self.run_fitq_grouped_moe(ip, route, m, self.dump.is_some())?
+            };
             let pf = self.pf.as_ref().unwrap();
             let layer_slot_table = self.tide.gpu_slot_table.slice(ip * n_exp * 4, n_exp * 4);
-            // gguf_moe_grouped writes unweighted expert outputs into tmp -> weighted reduction via moe_post_rows!
+            // gguf/fitq grouped writes unweighted expert outputs into tmp -> weighted reduction via moe_post_rows!
             self.backend.moe_post_rows(pf.moe_out, pf.moe_tmp, layer_slot_table, route, m, h, s)?;
             return Ok(ids);
         }

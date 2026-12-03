@@ -19,10 +19,12 @@ pub const SUPPORTED_MOE_W13_TYPES: &[u32] = &[
     19, // IQ1_S
     21, // IQ3_S
     22, // IQ2_S
+    29, // IQ1_M
 ];
 
 /// GPU-supported MoE `w2` (`ffn_down_exps.weight`) GGML type IDs in `backend.rs`.
 pub const SUPPORTED_MOE_W2_TYPES: &[u32] = &[
+    6,  // Q5_0
     20, // IQ4_NL
     39, // MXFP4
     40, // NVFP4
@@ -34,6 +36,7 @@ pub const SUPPORTED_DENSE_TYPES: &[u32] = &[
     0,  // F32
     1,  // F16
     2,  // Q4_0
+    6,  // Q5_0
     8,  // Q8_0
     12, // Q4_K (native GPU Q4_K fast-path for output.weight)
     13, // Q5_K
@@ -46,6 +49,7 @@ pub const SUPPORTED_DENSE_TYPES: &[u32] = &[
     21, // IQ3_S
     22, // IQ2_S
     23, // IQ4_XS
+    29, // IQ1_M
     30, // BF16 (zero-copy Host RAM fast-path for token_embd.weight)
     39, // MXFP4
     40, // NVFP4
@@ -698,8 +702,8 @@ mod tests {
         assert_eq!(r2.lm_head_type.as_deref(), Some("Q5_K"));
         assert!(r2.dense_vram_est_bytes > r1.dense_vram_est_bytes);
 
-        // Also check IQ3_XXS (18) + MXFP4 (39) and IQ1_S (19) + NVFP4 (40)
-        for &(w13, w2) in &[(18u32, 39u32), (19, 40), (16, 42), (17, 20)] {
+        // Also check IQ3_XXS (18) + MXFP4 (39), IQ1_S (19) + NVFP4 (40), and IQ3_S (21) + Q5_0 (6)
+        for &(w13, w2) in &[(18u32, 39u32), (19, 40), (16, 42), (17, 20), (21, 6)] {
             let p = build_synthetic_inkling_gguf("inkling2_loop", w13, w2, Some(12), 0);
             let r = inspect_gguf_header(&p).expect("inspect supported pair");
             let _ = std::fs::remove_file(&p);

@@ -38,6 +38,10 @@ __device__ __forceinline__ float gguf_ue4m3_half(uint32_t x) {
     return __uint_as_float(((exp + 119u) << 23) | (man << 20));
 }
 
+__device__ __forceinline__ float gguf_q50_val(uint32_t nib, uint32_t qh_bit) {
+    return static_cast<float>(static_cast<int32_t>(nib | ((qh_bit & 1u) << 4)) - 16);
+}
+
 // Dot 8 unsigned grid bytes with signs against x[0..7] (two float4s)
 __device__ __forceinline__ float gguf_dot8_u8_signed(uint64_t g, uint32_t signs, float4 x0, float4 x1) {
     uint32_t glo = static_cast<uint32_t>(g);
@@ -134,6 +138,32 @@ __device__ __forceinline__ float gguf_w13_row_dot(
                 sub += gguf_dot8_i8_delta(g, delta, xv[xbase + 2u * l], xv[xbase + 2u * l + 1u]);
             }
             acc = fmaf(sub, dl, acc);
+        }
+    } else if (ggml_type == 29u) {
+        // IQ1_M: 56 bytes / 256 (32B qs + 16B qh + 8B scales)
+        for (uint32_t s32 = lane; s32 < n32; s32 += 32u) {
+            uint32_t blk_idx = s32 >> 3;
+            uint32_t ib = s32 & 7u;
+            const uint8_t* blk = row_ptr + static_cast<size_t>(blk_idx) * 56u;
+            uint16_t sc0 = gguf_ld_u16(blk + 48u);
+            uint16_t sc1 = gguf_ld_u16(blk + 50u);
+            uint16_t sc2 = gguf_ld_u16(blk + 52u);
+            uint16_t sc3 = gguf_ld_u16(blk + 54u);
+            uint16_t d_bits = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            float d = gguf_f16_to_f32(d_bits);
+            uint16_t s16 = gguf_ld_u16(blk + 48u + 2u * (ib >> 1));
+            uint32_t sh = 6u * (ib & 1u);
+            float dl1 = d * static_cast<float>(2u * ((s16 >> sh) & 7u) + 1u);
+            float dl2 = d * static_cast<float>(2u * ((s16 >> (sh + 3u)) & 7u) + 1u);
+            uint32_t qh0 = blk[32u + 2u * ib];
+            uint32_t qh1 = blk[32u + 2u * ib + 1u];
+            uint32_t xbase = s32 << 3;
+            float sub1 = gguf_dot8_i8_delta(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 0u]) | ((qh0 << 8) & 0x700u)], (qh0 & 0x08u) ? -0.125f : 0.125f, xv[xbase + 0u], xv[xbase + 1u]);
+            sub1      += gguf_dot8_i8_delta(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 1u]) | ((qh0 << 4) & 0x700u)], (qh0 & 0x80u) ? -0.125f : 0.125f, xv[xbase + 2u], xv[xbase + 3u]);
+            float sub2 = gguf_dot8_i8_delta(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 2u]) | ((qh1 << 8) & 0x700u)], (qh1 & 0x08u) ? -0.125f : 0.125f, xv[xbase + 4u], xv[xbase + 5u]);
+            sub2      += gguf_dot8_i8_delta(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 3u]) | ((qh1 << 4) & 0x700u)], (qh1 & 0x80u) ? -0.125f : 0.125f, xv[xbase + 6u], xv[xbase + 7u]);
+            acc = fmaf(sub1, dl1, acc);
+            acc = fmaf(sub2, dl2, acc);
         }
     } else if (ggml_type == 16u) {
         // IQ2_XXS: 66 bytes / 256
@@ -350,6 +380,34 @@ __device__ __forceinline__ float gguf_w2_row_dot(
             }
             acc = fmaf(sub, d, acc);
         }
+    } else if (ggml_type == 6u) {
+        // Q5_0: 22 bytes / 32 (f16 d + u32 qh + 16B qs), 1 lane per 32-elem block
+        uint32_t n32 = k_cols >> 5;
+        for (uint32_t b = lane; b < n32; b += 32u) {
+            const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 22u;
+            float d = gguf_f16_to_f32(gguf_ld_u16(blk));
+            uint32_t qh = gguf_ld_u32(blk + 2u);
+            const uint8_t* qs = blk + 6u;
+            uint32_t xbase = b << 3;
+            float sub = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                uint32_t qw = gguf_ld_u32(qs + w * 4u);
+                uint32_t qh_lo = qh >> (w * 4u);
+                uint32_t qh_hi = qh >> (16u + w * 4u);
+                float4 xlo = xv[xbase + w];
+                float4 xhi = xv[xbase + 4u + w];
+                sub = fmaf(gguf_q50_val((qw >> 0) & 0xFu,  qh_lo),      xlo.x, sub);
+                sub = fmaf(gguf_q50_val((qw >> 4) & 0xFu,  qh_hi),      xhi.x, sub);
+                sub = fmaf(gguf_q50_val((qw >> 8) & 0xFu,  qh_lo >> 1), xlo.y, sub);
+                sub = fmaf(gguf_q50_val((qw >> 12) & 0xFu, qh_hi >> 1), xhi.y, sub);
+                sub = fmaf(gguf_q50_val((qw >> 16) & 0xFu, qh_lo >> 2), xlo.z, sub);
+                sub = fmaf(gguf_q50_val((qw >> 20) & 0xFu, qh_hi >> 2), xhi.z, sub);
+                sub = fmaf(gguf_q50_val((qw >> 24) & 0xFu, qh_lo >> 3), xlo.w, sub);
+                sub = fmaf(gguf_q50_val((qw >> 28) & 0xFu, qh_hi >> 3), xhi.w, sub);
+            }
+            acc = fmaf(sub, d, acc);
+        }
     } else {
         // Q2_0 (42, Unsloth fork): 18 bytes / 64, 1 lane per 32-elem half-block
         uint32_t n32 = k_cols >> 5;
@@ -515,6 +573,34 @@ __device__ __forceinline__ float4 gguf_w13_row_dot4(
             a1 = fmaf(s1, dl, a1);
             a2 = fmaf(s2, dl, a2);
             a3 = fmaf(s3, dl, a3);
+        }
+    } else if (ggml_type == 29u) {
+        // IQ1_M: 56 bytes / 256
+        for (uint32_t s32 = lane; s32 < n32; s32 += 32u) {
+            uint32_t blk_idx = s32 >> 3;
+            uint32_t ib = s32 & 7u;
+            const uint8_t* blk = row_ptr + static_cast<size_t>(blk_idx) * 56u;
+            uint16_t sc0 = gguf_ld_u16(blk + 48u);
+            uint16_t sc1 = gguf_ld_u16(blk + 50u);
+            uint16_t sc2 = gguf_ld_u16(blk + 52u);
+            uint16_t sc3 = gguf_ld_u16(blk + 54u);
+            uint16_t d_bits = static_cast<uint16_t>((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+            float d = gguf_f16_to_f32(d_bits);
+            uint16_t s16 = gguf_ld_u16(blk + 48u + 2u * (ib >> 1));
+            uint32_t sh = 6u * (ib & 1u);
+            float dl1 = d * static_cast<float>(2u * ((s16 >> sh) & 7u) + 1u);
+            float dl2 = d * static_cast<float>(2u * ((s16 >> (sh + 3u)) & 7u) + 1u);
+            uint32_t qh0 = blk[32u + 2u * ib];
+            uint32_t qh1 = blk[32u + 2u * ib + 1u];
+            uint32_t xbase = s32 << 3;
+            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+            gguf_dot8_i8_delta_dot4(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 0u]) | ((qh0 << 8) & 0x700u)], (qh0 & 0x08u) ? -0.125f : 0.125f, xv0, xv1, xv2, xv3, xbase + 0u, p0, p1, p2, p3);
+            gguf_dot8_i8_delta_dot4(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 1u]) | ((qh0 << 4) & 0x700u)], (qh0 & 0x80u) ? -0.125f : 0.125f, xv0, xv1, xv2, xv3, xbase + 2u, p0, p1, p2, p3);
+            a0 = fmaf(p0, dl1, a0); a1 = fmaf(p1, dl1, a1); a2 = fmaf(p2, dl1, a2); a3 = fmaf(p3, dl1, a3);
+            p0 = 0.0f; p1 = 0.0f; p2 = 0.0f; p3 = 0.0f;
+            gguf_dot8_i8_delta_dot4(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 2u]) | ((qh1 << 8) & 0x700u)], (qh1 & 0x08u) ? -0.125f : 0.125f, xv0, xv1, xv2, xv3, xbase + 4u, p0, p1, p2, p3);
+            gguf_dot8_i8_delta_dot4(GGUF_IQ1S_GRID[static_cast<uint32_t>(blk[4u * ib + 3u]) | ((qh1 << 4) & 0x700u)], (qh1 & 0x80u) ? -0.125f : 0.125f, xv0, xv1, xv2, xv3, xbase + 6u, p0, p1, p2, p3);
+            a0 = fmaf(p0, dl2, a0); a1 = fmaf(p1, dl2, a1); a2 = fmaf(p2, dl2, a2); a3 = fmaf(p3, dl2, a3);
         }
     } else if (ggml_type == 16u) {
         for (uint32_t s32 = lane; s32 < n32; s32 += 32u) {
@@ -752,6 +838,36 @@ __device__ __forceinline__ float4 gguf_w2_row_dot4(
             }
             a0 = fmaf(s0, d, a0); a1 = fmaf(s1, d, a1); a2 = fmaf(s2, d, a2); a3 = fmaf(s3, d, a3);
         }
+    } else if (ggml_type == 6u) {
+        // Q5_0: 22 bytes / 32, 1 lane per 32-elem block (4-way)
+        uint32_t n32 = k_cols >> 5;
+        for (uint32_t b = lane; b < n32; b += 32u) {
+            const uint8_t* blk = row_ptr + static_cast<size_t>(b) * 22u;
+            float d = gguf_f16_to_f32(gguf_ld_u16(blk));
+            uint32_t qh = gguf_ld_u32(blk + 2u);
+            const uint8_t* qs = blk + 6u;
+            uint32_t xbase = b << 3;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                uint32_t qw = gguf_ld_u32(qs + w * 4u);
+                uint32_t qh_lo = qh >> (w * 4u);
+                uint32_t qh_hi = qh >> (16u + w * 4u);
+                gguf_fma4(
+                    gguf_q50_val((qw >> 0) & 0xFu,  qh_lo),
+                    gguf_q50_val((qw >> 8) & 0xFu,  qh_lo >> 1),
+                    gguf_q50_val((qw >> 16) & 0xFu, qh_lo >> 2),
+                    gguf_q50_val((qw >> 24) & 0xFu, qh_lo >> 3),
+                    xv0, xv1, xv2, xv3, xbase + w, s0, s1, s2, s3);
+                gguf_fma4(
+                    gguf_q50_val((qw >> 4) & 0xFu,  qh_hi),
+                    gguf_q50_val((qw >> 12) & 0xFu, qh_hi >> 1),
+                    gguf_q50_val((qw >> 20) & 0xFu, qh_hi >> 2),
+                    gguf_q50_val((qw >> 28) & 0xFu, qh_hi >> 3),
+                    xv0, xv1, xv2, xv3, xbase + 4u + w, s0, s1, s2, s3);
+            }
+            a0 = fmaf(s0, d, a0); a1 = fmaf(s1, d, a1); a2 = fmaf(s2, d, a2); a3 = fmaf(s3, d, a3);
+        }
     } else {
         // Q2_0 (42): 18 bytes / 64, 1 lane per 32-elem half-block (4-way)
         uint32_t n32 = k_cols >> 5;
@@ -800,6 +916,7 @@ __device__ __forceinline__ float4 gguf_w2_row_dot4(
 __device__ __forceinline__ uint32_t gguf_w13_row_bytes(uint32_t ggml_type, uint32_t k_cols) {
     uint32_t nb = k_cols >> 8;
     if (ggml_type == 19u) return nb * 50u;
+    if (ggml_type == 29u) return nb * 56u;
     if (ggml_type == 16u) return nb * 66u;
     if (ggml_type == 17u) return nb * 74u;
     if (ggml_type == 18u) return nb * 98u;
@@ -811,6 +928,7 @@ __device__ __forceinline__ uint32_t gguf_w2_row_bytes(uint32_t ggml_type, uint32
     if (ggml_type == 39u) return (k_cols >> 5) * 17u;
     if (ggml_type == 40u) return (k_cols >> 6) * 36u;
     if (ggml_type == 20u) return (k_cols >> 5) * 18u;
+    if (ggml_type == 6u) return (k_cols >> 5) * 22u;
     return (k_cols >> 6) * 18u;
 }
 
@@ -1063,6 +1181,48 @@ __device__ __forceinline__ void gguf_w13_decode_spec_body(
             acc_g = fmaf(fmaf((qhg & 0x8000u) ? -0.125f : 0.125f, sx16, sg), dg, acc_g);
             acc_u = fmaf(fmaf((qhu & 0x8000u) ? -0.125f : 0.125f, sx16, su), du, acc_u);
         }
+    } else if constexpr (FMT == 29u) {
+        // IQ1_M: 56 B / 256 (32B qs + 16B qh + 8B scales)
+        // l16 in 0..15 maps 1:1 to a 16-elem sub-block: 1 qh byte, 2 qs bytes, 1 3-bit sub-scale.
+        uint32_t sc_off = 48u + 2u * (l16 >> 2);
+        uint32_t sc_sh  = 3u * (l16 & 3u);
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t* pg = r_g + b * 56u;
+            const uint8_t* pu = r_u + b * 56u;
+
+            uint32_t qsg = gguf_ld16_u(pg + 2u * l16);
+            uint32_t qsu = gguf_ld16_u(pu + 2u * l16);
+            uint32_t qhg = pg[32u + l16];
+            uint32_t qhu = pu[32u + l16];
+
+            uint32_t dg_bits = (gguf_ld16_u(pg + 48u) >> 12) | ((gguf_ld16_u(pg + 50u) >> 8) & 0x00F0u)
+                             | ((gguf_ld16_u(pg + 52u) >> 4) & 0x0F00u) | (gguf_ld16_u(pg + 54u) & 0xF000u);
+            uint32_t du_bits = (gguf_ld16_u(pu + 48u) >> 12) | ((gguf_ld16_u(pu + 50u) >> 8) & 0x00F0u)
+                             | ((gguf_ld16_u(pu + 52u) >> 4) & 0x0F00u) | (gguf_ld16_u(pu + 54u) & 0xF000u);
+            float dg = gguf_f16_to_f32(static_cast<uint16_t>(dg_bits))
+                     * static_cast<float>(2u * ((gguf_ld16_u(pg + sc_off) >> sc_sh) & 7u) + 1u);
+            float du = gguf_f16_to_f32(static_cast<uint16_t>(du_bits))
+                     * static_cast<float>(2u * ((gguf_ld16_u(pu + sc_off) >> sc_sh) & 7u) + 1u);
+
+            uint32_t xb = (b << 6) + (l16 << 2);
+            uint64_t gg0 = GGUF_IQ1S_GRID[(qsg & 0xFFu) | ((qhg & 7u) << 8)];
+            uint64_t gu0 = GGUF_IQ1S_GRID[(qsu & 0xFFu) | ((qhu & 7u) << 8)];
+            uint64_t gg1 = GGUF_IQ1S_GRID[(qsg >> 8)   | (((qhg >> 4) & 7u) << 8)];
+            uint64_t gu1 = GGUF_IQ1S_GRID[(qsu >> 8)   | (((qhu >> 4) & 7u) << 8)];
+
+            float4 x0 = sx4[xb + 0u], x1 = sx4[xb + 1u];
+            float sx0 = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+            float sg = fmaf((qhg & 0x08u) ? -0.125f : 0.125f, sx0, gguf_dot8_iq1s_v3(gg0, x0, x1));
+            float su = fmaf((qhu & 0x08u) ? -0.125f : 0.125f, sx0, gguf_dot8_iq1s_v3(gu0, x0, x1));
+
+            float4 x2 = sx4[xb + 2u], x3 = sx4[xb + 3u];
+            float sx1 = (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
+            sg += fmaf((qhg & 0x80u) ? -0.125f : 0.125f, sx1, gguf_dot8_iq1s_v3(gg1, x2, x3));
+            su += fmaf((qhu & 0x80u) ? -0.125f : 0.125f, sx1, gguf_dot8_iq1s_v3(gu1, x2, x3));
+
+            acc_g = fmaf(sg, dg, acc_g);
+            acc_u = fmaf(su, du, acc_u);
+        }
     } else if constexpr (FMT == 18u) {
         // IQ3_XXS: 98 B / 256, 16 lanes/row (2 lanes per 32-block)
         for (uint32_t b = 0u; b < nb; ++b) {
@@ -1201,6 +1361,7 @@ DEFINE_GGUF_W13_DECODE_SPEC(smalltide_gguf_moe_w13_decode_iq2xs,  17u)
 DEFINE_GGUF_W13_DECODE_SPEC(smalltide_gguf_moe_w13_decode_iq2s,   22u)
 DEFINE_GGUF_W13_DECODE_SPEC(smalltide_gguf_moe_w13_decode_iq3xxs, 18u)
 DEFINE_GGUF_W13_DECODE_SPEC(smalltide_gguf_moe_w13_decode_iq3s,  21u)
+DEFINE_GGUF_W13_DECODE_SPEC(smalltide_gguf_moe_w13_decode_iq1m,  29u)
 #undef DEFINE_GGUF_W13_DECODE_SPEC
 
 // ---------------------------------------------------------------------------
@@ -1379,6 +1540,62 @@ __device__ __forceinline__ void gguf_w2_decode_spec_body(
             tmp[static_cast<size_t>(k_idx) * hidden + ha] = va;
             if (ha + 1u < hidden) tmp[static_cast<size_t>(k_idx) * hidden + ha + 1u] = vb;
         }
+    } else if constexpr (FMT == 6u) {
+        // Q5_0: 22 B / 32, 8 lanes/row, 2 rows/sub8 -> 64 rows/block
+        uint32_t l8 = threadIdx.x & 7u;
+        uint32_t sub8 = threadIdx.x >> 3;
+        uint32_t ha = h_base + sub8 * 2u;
+        if (ha >= hidden) return;
+        uint32_t hb = (ha + 1u < hidden) ? (ha + 1u) : ha;
+        const uint8_t* ra = exp_ptr + static_cast<size_t>(ha) * row_bytes;
+        const uint8_t* rb = exp_ptr + static_cast<size_t>(hb) * row_bytes;
+        uint32_t n32 = inter >> 5;
+        float acc_a = 0.0f, acc_b = 0.0f;
+        for (uint32_t b = l8; b < n32; b += 8u) {
+            const uint8_t* ba = ra + b * 22u;
+            const uint8_t* bb = rb + b * 22u;
+            float da = gguf_f16_to_f32(gguf_ld16_u(ba));
+            float db = gguf_f16_to_f32(gguf_ld16_u(bb));
+            uint32_t qha = gguf_ld_u32(ba + 2u);
+            uint32_t qhb = gguf_ld_u32(bb + 2u);
+            const uint8_t* qsa = ba + 6u;
+            const uint8_t* qsb = bb + 6u;
+            uint32_t xb = b << 3;
+            float sub_a = 0.0f, sub_b = 0.0f;
+            #pragma nounroll
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                uint32_t qwa = gguf_ld_u32(qsa + w * 4u);
+                uint32_t qwb = gguf_ld_u32(qsb + w * 4u);
+                uint32_t qha_lo = qha >> (w * 4u), qha_hi = qha >> (16u + w * 4u);
+                uint32_t qhb_lo = qhb >> (w * 4u), qhb_hi = qhb >> (16u + w * 4u);
+                float4 xlo = sm4[xb + w];
+                float4 xhi = sm4[xb + 4u + w];
+                sub_a = fmaf(gguf_q50_val((qwa >> 0) & 0xFu,  qha_lo),      xlo.x, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 4) & 0xFu,  qha_hi),      xhi.x, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 8) & 0xFu,  qha_lo >> 1), xlo.y, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 12) & 0xFu, qha_hi >> 1), xhi.y, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 16) & 0xFu, qha_lo >> 2), xlo.z, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 20) & 0xFu, qha_hi >> 2), xhi.z, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 24) & 0xFu, qha_lo >> 3), xlo.w, sub_a);
+                sub_a = fmaf(gguf_q50_val((qwa >> 28) & 0xFu, qha_hi >> 3), xhi.w, sub_a);
+                sub_b = fmaf(gguf_q50_val((qwb >> 0) & 0xFu,  qhb_lo),      xlo.x, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 4) & 0xFu,  qhb_hi),      xhi.x, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 8) & 0xFu,  qhb_lo >> 1), xlo.y, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 12) & 0xFu, qhb_hi >> 1), xhi.y, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 16) & 0xFu, qhb_lo >> 2), xlo.z, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 20) & 0xFu, qhb_hi >> 2), xhi.z, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 24) & 0xFu, qhb_lo >> 3), xlo.w, sub_b);
+                sub_b = fmaf(gguf_q50_val((qwb >> 28) & 0xFu, qhb_hi >> 3), xhi.w, sub_b);
+            }
+            acc_a = fmaf(sub_a, da, acc_a);
+            acc_b = fmaf(sub_b, db, acc_b);
+        }
+        float va = wave8_sum(acc_a) * sc;
+        float vb = wave8_sum(acc_b) * sc;
+        if (l8 == 0u) {
+            tmp[static_cast<size_t>(k_idx) * hidden + ha] = va;
+            if (ha + 1u < hidden) tmp[static_cast<size_t>(k_idx) * hidden + ha + 1u] = vb;
+        }
     } else {
         // MXFP4 (39): 4 lanes/row -> 64 rows/block
 
@@ -1442,6 +1659,7 @@ DEFINE_GGUF_W2_DECODE_SPEC(smalltide_gguf_moe_w2_decode_mxfp4, 39u)
 DEFINE_GGUF_W2_DECODE_SPEC(smalltide_gguf_moe_w2_decode_nvfp4, 40u)
 DEFINE_GGUF_W2_DECODE_SPEC(smalltide_gguf_moe_w2_decode_q20,   42u)
 DEFINE_GGUF_W2_DECODE_SPEC(smalltide_gguf_moe_w2_decode_iq4nl, 20u)
+DEFINE_GGUF_W2_DECODE_SPEC(smalltide_gguf_moe_w2_decode_q50,   6u)
 #undef DEFINE_GGUF_W2_DECODE_SPEC
 
 // ---------------------------------------------------------------------------

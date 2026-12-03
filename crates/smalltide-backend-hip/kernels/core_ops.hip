@@ -431,6 +431,7 @@ __device__ __forceinline__ uint32_t kv_phys(const uint32_t* __restrict__ page_ta
 
 #include "moe_ops.hip"
 #include "gguf_moe_ops.hip"
+#include "fitq_moe_ops.hip"
 #include "gguf_q4k_ops.hip"
 #include "attn_ops.hip"
 #include "inkling2_ops.hip"
